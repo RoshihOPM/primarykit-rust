@@ -502,7 +502,8 @@ Cancel: `orders::cancel`, then `inventory::release_reservation` for
 `inventory::commit_reservation`. Keep one lock order: organization row,
 idempotency receipt, order row, then inventory (reservation header, warehouses
 ascending, balances ascending). Use READ COMMITTED, commit on `Ok` and roll
-back on any `Err`.
+back on any `Err`. CI runs this flow, including concurrent checkouts and retries:
+see `tests/generated/checkout.rs` in the PrimaryKit repository.
 
 A trigger rejects UPDATE, DELETE and TRUNCATE of `order_lines`. Database owners
 can disable it, and direct SQL can still edit order headers or append lines. An
@@ -587,23 +588,9 @@ transaction**: several can deadlock with other transactions, in which case
 PostgreSQL aborts one with SQLSTATE 40P01 and the whole transaction should be
 retried.
 
-The modules do not depend on each other. An application that also installs
-`catalog` and `orders` joins them by tenant id and SKU:
-
-```rust
-let mut tx = pool.begin().await?;
-// authorise: e.g. organizations::access_in_tx(&mut tx, actor, tenant); optional idempotency::begin
-let quotes = catalog::quote(&mut tx, tenant, &skus).await?;            // no locks; check one currency
-let order = orders::place(&mut tx, tenant, actor, &new_order).await?;   // unit prices copied from quotes
-inventory::reserve(&mut tx, tenant, actor, &format!("order:{}", order.id), &stock_lines).await?;
-tx.commit().await?;                                                     // any Err: roll back everything
-```
-
-Cancel with `orders::cancel` then
-`inventory::release_reservation(.., "order:<id>")`; fulfil with
-`orders::transition(.., Fulfilled)` then `inventory::commit_reservation`. Lock
-order across modules: organization row, idempotency receipt, order row, then
-inventory.
+The module does not depend on `catalog` or `orders`. To use them together, see
+[Orders](#orders-snapshots-and-status-transitions) for the checkout transaction
+and the lock order across modules.
 
 Left out: transfers between warehouses (one `issue` plus one `receive` in one
 transaction is not deadlock-safe; retry on 40P01), idempotency keys for
@@ -788,24 +775,8 @@ take your transaction and never commit: commit on `Ok`, roll back on any `Err`
   makes the whole call `NotFound`. It takes no locks, and you must check that
   all lines use one currency.
 
-With inventory and orders (the modules do not depend on each other; your
-application joins them by tenant id and SKU):
-
-```rust
-let mut tx = pool.begin().await?;
-// authorise: e.g. organizations::access_in_tx(&mut tx, actor, tenant); optional idempotency::begin
-let quotes = catalog::quote(&mut tx, tenant, &skus).await?;            // no locks; check one currency
-let order = orders::place(&mut tx, tenant, actor, &new_order).await?;   // unit prices copied from quotes
-inventory::reserve(&mut tx, tenant, actor, &format!("order:{}", order.id), &stock_lines).await?;
-tx.commit().await?;                                                     // any Err: roll back everything
-```
-
-Cancel with `orders::cancel`, then
-`inventory::release_reservation(.., "order:<id>")`. Fulfil with
-`orders::transition(.., Fulfilled)`, then `inventory::commit_reservation`. Lock
-order across modules: organization row, idempotency receipt, order row, then
-inventory (reservation header, warehouses ascending, balances ascending).
-Catalog takes no locks in this flow.
+The module does not depend on `inventory` or `orders`. To use them together, see
+[Orders](#orders-snapshots-and-status-transitions) for the checkout transaction.
 
 Not included: typed attributes, variants, multiple prices or price lists,
 discounts, taxes, price history, currency conversion or ISO 4217 validation,
