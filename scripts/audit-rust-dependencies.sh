@@ -37,7 +37,7 @@ audit_lockfile "$temporary_root/audit_basic/Cargo.lock"
 
 echo "Generating PostgreSQL Axum service with all security-sensitive modules"
 cargo run --locked -p primarykit -- new audit_postgres --template postgres --output "$temporary_root"
-for module in audit permissions api_keys auth_http auth_smtp owned_records webhooks tasks; do
+for module in audit permissions api_keys auth_http auth_smtp owned_records webhooks tasks feature_flags idempotency rate_limit organizations; do
     cargo run --locked -p primarykit -- add "$module" --project "$temporary_root/audit_postgres"
 done
 cargo generate-lockfile --manifest-path "$temporary_root/audit_postgres/Cargo.toml"

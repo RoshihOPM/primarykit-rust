@@ -266,6 +266,13 @@ mod tests {
         );
         let accepted = FeatureFlags::parse(&entries(MAX_FLAGS)).expect("256 entries");
         assert_eq!(accepted.enabled().count(), MAX_FLAGS);
+
+        let padded = |length: usize| format!("{:<length$}", "a=true");
+        assert!(FeatureFlags::parse(&padded(MAX_SPEC_BYTES)).is_ok());
+        assert_eq!(
+            FeatureFlags::parse(&padded(MAX_SPEC_BYTES + 1)),
+            Err(FlagError::TooLarge)
+        );
     }
 
     #[test]

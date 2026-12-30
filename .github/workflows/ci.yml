@@ -61,6 +61,8 @@ jobs:
           cargo run -p primarykit -- modules
           cargo run -p primarykit -- add pagination --project "$RUNNER_TEMP/smoke_api"
           cargo run -p primarykit -- add tasks --project "$RUNNER_TEMP/smoke_api"
+          cargo run -p primarykit -- add feature_flags --project "$RUNNER_TEMP/smoke_api"
+          test -f "$RUNNER_TEMP/smoke_api/src/modules/feature_flags.rs"
           test -f "$RUNNER_TEMP/smoke_api/src/modules/tasks.rs"
           test -f "$RUNNER_TEMP/smoke_api/src/modules/tasks_tests.rs"
           test -f "$RUNNER_TEMP/smoke_api/src/modules/api_errors.rs"
@@ -79,7 +81,7 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:17-alpine
         env:
           POSTGRES_USER: primarykit
           POSTGRES_PASSWORD: primarykit_dev_only
@@ -140,6 +142,13 @@ jobs:
           test -f "$RUNNER_TEMP/db_api/migrations/20261103000002_create_auth.sql"
           test -f "$RUNNER_TEMP/db_api/migrations/20261103000003_create_rbac.sql"
           test -f "$RUNNER_TEMP/db_api/migrations/20261103000001_create_audit_events.sql"
+          for module in feature_flags idempotency rate_limit organizations; do
+            cargo run -p primarykit -- add "$module" --project "$RUNNER_TEMP/db_api"
+            test -f "$RUNNER_TEMP/db_api/src/modules/$module.rs"
+          done
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000001_create_idempotency_receipts.sql"
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000002_create_rate_limit_buckets.sql"
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000003_create_organizations.sql"
           cd "$RUNNER_TEMP/db_api"
           cargo fmt --all -- --check
           cargo clippy --all-targets -- -D warnings
