@@ -30,6 +30,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | owned_records | postgres | permissions | Tenant and owner-aware SQL access |
 | organizations | postgres | auth | Tenants, role memberships, tenant access check, last-owner protection |
 | webhooks | postgres | none | Signed inbound webhook receipts and durable outbound delivery |
+| storage | postgres | auth | Private local-disk files: metadata in PostgreSQL, size limit, sniffed type allow-list |
 | idempotency | postgres | none | Command replay receipts committed with the caller's transaction |
 | tasks | basic / postgres | none | Durable RabbitMQ worker with retries, DLQ and shutdown |
 
@@ -514,6 +515,49 @@ A generated project does not automatically run a consumer or configure a
 RabbitMQ account. Deployment must provide broker credentials, TLS validation,
 queue monitoring and worker lifecycle management. Integration tests run
 against `AMQP_URL` when set; CI provisions an ephemeral RabbitMQ instance.
+
+## Private file storage (local disk)
+
+    primarykit add storage --project ./db_api
+
+Files live in a local directory and their metadata in `storage_files`. Only the
+owner (an active account) can see, download or delete a file, within one tenant.
+The module adds no routes and trusts the caller's `tenant_id`: derive it from
+trusted data (for example `organizations::access_in_tx`) and authorise first.
+
+Create the store once at startup with `LocalStore::new(root, max_file_bytes)`.
+Use one root per database, private to the service user and never served by a web
+server. Upload like this:
+
+1. `begin_upload(pool, &store, tenant_id, user, client_name)`;
+2. loop `upload.write(chunk)`; if it fails, call `upload.abort(pool)`;
+3. `upload.finish(&mut tx)`, link your business row in the same transaction,
+   then commit.
+
+`begin_upload` commits a `pending` row before any byte reaches disk, so every
+file has a row, and only `ready` rows are served. Disk and database are not
+updated atomically: a crash, a dropped `Upload`, a failed `finish` or a rollback
+leaves a `pending` row and perhaps a partial file. `delete` only marks the row,
+so the bytes of deleted files remain on disk until purged. **Schedule `purge`**:
+it is the only reclaimer, removes the file before the row and is safe to repeat.
+An upload must finish within the pending grace (at least one hour). `purge`
+counts a missing file as removed, so do not run it while the root is unmounted
+or pointed elsewhere. A file it cannot remove keeps its row and is logged; such
+rows occupy batch slots until the cause is fixed.
+
+Accepted types are PNG, JPEG, WEBP and PDF, detected from magic bytes; the
+extension must agree, and a client-declared type is never used. Magic bytes do
+not prove that a file is harmless. Serve downloads with
+`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and
+`Cache-Control: private, no-store`.
+
+Not included: S3 or any object store and any storage trait, tenant-administrator
+access or sharing, HTTP routes and multipart parsing, quotas (rate limit uploads
+in your application), antivirus or image processing, a configurable allow-list
+(edit the copied module and migration), resumable or ranged transfers,
+deduplication, encryption at rest, signed URLs, audit events, timestamps in
+returned values, blocking account deactivation during an upload, and a scan for
+files placed in the root by anything else.
 
 ## Organizations (tenants)
 

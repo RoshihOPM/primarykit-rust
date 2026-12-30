@@ -161,6 +161,17 @@ static OWNED_RECORDS_FILES: &[ModuleFile] = &[
     },
 ];
 
+static STORAGE_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/storage.rs",
+        source: include_str!("../../../modules/storage/storage.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000004_create_storage_files.sql",
+        source: include_str!("../../../modules/storage/20261230000004_create_storage_files.sql"),
+    },
+];
+
 static ORGANIZATIONS_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "src/modules/organizations.rs",
@@ -367,6 +378,19 @@ pub static MODULES: &[ModuleInfo] = &[
         requires_postgres: true,
         cargo_dependencies: &[],
         files: OWNED_RECORDS_FILES,
+    },
+    ModuleInfo {
+        name: "storage",
+        description: "Private local-disk files with PostgreSQL metadata, size and type limits",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &[
+            "hex = \"0.4\"",
+            "rand = \"0.8\"",
+            "sha2 = \"0.10\"",
+            "thiserror = \"2\"",
+        ],
+        files: STORAGE_FILES,
     },
     ModuleInfo {
         name: "organizations",
@@ -921,6 +945,28 @@ mod tests {
             .0
             .join("migrations/20261104000005_create_owned_records.sql")
             .is_file());
+    }
+
+    #[test]
+    fn storage_installs_with_auth() {
+        let project = TempProject::new("postgres");
+        let installed = install_module(&project.0, "storage").expect("install");
+        assert_eq!(installed, ["auth", "storage"]);
+        assert!(project.0.join("src/modules/storage.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000004_create_storage_files.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("hex = \"0.4\""));
+        assert!(manifest.contains("rand = \"0.8\""));
+    }
+
+    #[test]
+    fn storage_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "storage").is_err());
+        assert!(!project.0.join("src/modules/storage.rs").exists());
     }
 
     #[test]
