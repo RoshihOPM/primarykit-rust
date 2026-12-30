@@ -7,7 +7,9 @@
 //! - Disk and database are not updated atomically. A crash, a dropped
 //!   [`Upload`] or a rolled-back `finish` leaves a `pending` row; `delete` only
 //!   marks the row. [`purge`] is the single reclaimer (file first, then row)
-//!   and must be scheduled.
+//!   and must be scheduled. Cancelling its caller does not interrupt it.
+//! - On unix the root directory is synced after files are created (`finish`)
+//!   or removed (`purge`, `abort`), before the database records that change.
 //! - No path component comes from the client; size, SHA-256 and content type
 //!   are what the server measured. Uploads never exceed the configured limit
 //!   and downloads never yield more than the recorded size.
@@ -209,6 +211,15 @@ fn is_intact(path: &Path, size: u64) -> io::Result<bool> {
     }
 }
 
+/// Makes entries created or removed directly under `root` durable (unix only).
+fn sync_directory(root: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(root)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
 fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -404,17 +415,16 @@ impl Upload {
         let root = self.root.clone();
         blocking(move || {
             file.sync_all()?;
-            #[cfg(unix)]
-            File::open(&root)?.sync_all()?;
-            #[cfg(not(unix))]
-            let _ = root;
-            Ok(())
+            sync_directory(&root)
         })
         .await?;
 
-        // Lock the row before looking at the file: purge removes files only
-        // while holding this lock. A purge that removed the file and then
-        // failed to commit leaves a pending row that must not become ready.
+        // Lock the row before looking at the file: purge removes files while
+        // holding this lock, in a task that outlives a cancelled caller. A purge
+        // that removed the file and then failed to commit leaves a pending row
+        // that must not become ready. Residual case: if purge loses its database
+        // connection (or its runtime shuts down) during removal, the lock is
+        // released early. Only uploads older than the pending grace are exposed.
         sqlx::query_scalar::<_, i64>(
             "SELECT id FROM storage_files WHERE id = $1 AND tenant_id = $2 \
              AND owner_user_id = $3 AND status = 'pending' FOR UPDATE",
@@ -453,9 +463,19 @@ impl Upload {
 
     /// Removes the partial file, then the row. Call it when `write` fails.
     pub async fn abort(self, pool: &PgPool) -> Result<(), StorageError> {
-        let Self { id, path, file, .. } = self;
+        let Self {
+            id,
+            root,
+            path,
+            file,
+            ..
+        } = self;
         drop(file);
-        blocking(move || remove_if_present(&path)).await?;
+        blocking(move || {
+            remove_if_present(&path)?;
+            sync_directory(&root)
+        })
+        .await?;
         sqlx::query("DELETE FROM storage_files WHERE id = $1 AND status = 'pending'")
             .bind(id)
             .execute(pool)
@@ -650,6 +670,10 @@ pub async fn delete(
 /// Reclaims at most `batch` (1..=100) abandoned uploads and deleted files and
 /// returns how many rows were removed. Safe to run concurrently and to repeat
 /// after a crash. A row whose file cannot be removed is kept and logged.
+///
+/// The work runs in its own task: dropping this future (timeout, `select!`)
+/// does not stop it, so row locks are not released while files are being
+/// removed.
 pub async fn purge(
     pool: &PgPool,
     store: &LocalStore,
@@ -663,6 +687,30 @@ pub async fn purge(
     {
         return Err(StorageError::InvalidInput);
     }
+    let (pool, store) = (pool.clone(), store.clone());
+    tokio::spawn(async move {
+        reclaim(
+            &pool,
+            &store,
+            pending_grace_seconds,
+            deleted_retention_seconds,
+            batch,
+        )
+        .await
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// One purge transaction. Its future must not be dropped by a caller: see
+/// [`purge`].
+async fn reclaim(
+    pool: &PgPool,
+    store: &LocalStore,
+    pending_grace_seconds: i64,
+    deleted_retention_seconds: i64,
+    batch: i64,
+) -> Result<u64, StorageError> {
     let mut tx = pool.begin().await?;
     // A plain locking SELECT, so LIMIT bounds the locked rows.
     let doomed: Vec<(i64, String)> = sqlx::query_as(
@@ -692,6 +740,10 @@ pub async fn purge(
                     tracing::warn!(file_id = id, %error, "purge could not remove a file");
                 }
             }
+        }
+        // A failure keeps every row, so a later purge retries.
+        if !removed.is_empty() {
+            sync_directory(&root)?;
         }
         Ok(removed)
     })
@@ -1439,6 +1491,10 @@ mod tests {
             .await
             .expect("open")
             .is_none());
+        assert!(list(&pool, &tenant, owner, 0, 100)
+            .await
+            .expect("list")
+            .is_empty());
         assert!(path.is_file());
         assert_eq!(sweep(&pool, &store, 3600, 100).await, 0);
         assert!(path.is_file());
@@ -1555,6 +1611,88 @@ mod tests {
         assert!(path_of(&pool, &temp, id).await.is_file());
         lock.rollback().await.expect("rollback");
         assert_eq!(sweep(&pool, &store, 0, 100).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_caller_does_not_interrupt_a_purge() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let _guard = PURGE.lock().await;
+        let temp = TempRoot::new();
+        let store = temp.store(1 << 20);
+        drain(&pool, &store).await;
+        let (tenant, owner) = (tenant(), user(&pool).await);
+        let id = start(&pool, &store, &tenant, owner).await.file_id();
+        backdate(&pool, id).await;
+        let path = path_of(&pool, &temp, id).await;
+
+        // SHARE lets purge lock and select its rows but holds back its DELETE,
+        // so it cannot finish before the caller is cancelled.
+        let mut blocker = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE storage_files IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .expect("lock");
+        let (task_pool, task_store) = (pool.clone(), store.clone());
+        let caller =
+            tokio::spawn(async move { purge(&task_pool, &task_store, 3600, 0, 100).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("purge removes the file");
+        caller.abort();
+        assert!(caller.await.expect_err("cancelled").is_cancelled());
+        blocker.rollback().await.expect("rollback");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while status(&pool, id).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("purge must still delete the row and commit");
+    }
+
+    /// A write-only root allows unlinking but cannot be opened for syncing.
+    /// Returns early for privileged users, who ignore the permission bits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rows_are_kept_when_the_root_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let _guard = PURGE.lock().await;
+        let temp = TempRoot::new();
+        let store = temp.store(1 << 20);
+        drain(&pool, &store).await;
+        let (tenant, owner) = (tenant(), user(&pool).await);
+        let aborted = start(&pool, &store, &tenant, owner).await;
+        let aborted_id = aborted.file_id();
+        let purged = start(&pool, &store, &tenant, owner).await.file_id();
+        backdate(&pool, purged).await;
+        let mode = |bits| fs::set_permissions(&temp.root, fs::Permissions::from_mode(bits));
+        mode(0o300).expect("write-only root");
+        if File::open(&temp.root).is_ok() {
+            mode(0o700).expect("restore");
+            aborted.abort(&pool).await.expect("abort");
+            return;
+        }
+
+        let abort = aborted.abort(&pool).await;
+        let sweep_result = purge(&pool, &store, 3600, 0, 100).await;
+        mode(0o700).expect("restore");
+        assert!(matches!(abort, Err(StorageError::Io(_))));
+        assert!(matches!(sweep_result, Err(StorageError::Io(_))));
+        assert_eq!(status(&pool, aborted_id).await.as_deref(), Some("pending"));
+        assert_eq!(status(&pool, purged).await.as_deref(), Some("pending"));
+
+        backdate(&pool, aborted_id).await;
+        assert_eq!(sweep(&pool, &store, 0, 100).await, 2);
     }
 
     #[tokio::test]

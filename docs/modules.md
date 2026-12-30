@@ -682,6 +682,10 @@ updated atomically: a crash, a dropped `Upload`, a failed `finish` or a rollback
 leaves a `pending` row and perhaps a partial file. `delete` only marks the row,
 so the bytes of deleted files remain on disk until purged. **Schedule `purge`**:
 it is the only reclaimer, removes the file before the row and is safe to repeat.
+It runs in its own task, so a timeout or `select!` around it does not interrupt
+it. On unix it and `abort` sync the root directory before deleting rows. A lost
+database connection (or runtime shutdown) during removal can still release the
+row locks early, which only endangers uploads that outlived the grace.
 An upload must finish within the pending grace (at least one hour). `purge`
 counts a missing file as removed, so do not run it while the root is unmounted
 or pointed elsewhere. A file it cannot remove keeps its row and is logged; such
