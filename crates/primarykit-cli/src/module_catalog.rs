@@ -192,6 +192,17 @@ static RATE_LIMIT_FILES: &[ModuleFile] = &[
     },
 ];
 
+static INVENTORY_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/inventory.rs",
+        source: include_str!("../../../modules/inventory/inventory.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000006_create_inventory.sql",
+        source: include_str!("../../../modules/inventory/20261230000006_create_inventory.sql"),
+    },
+];
+
 static WEBHOOK_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "src/modules/webhooks.rs",
@@ -345,6 +356,14 @@ pub static MODULES: &[ModuleInfo] = &[
         requires_postgres: true,
         cargo_dependencies: &["sha2 = \"0.10\"", "thiserror = \"2\""],
         files: IDEMPOTENCY_FILES,
+    },
+    ModuleInfo {
+        name: "inventory",
+        description: "Warehouses, append-only stock ledger, non-negative balances and reservations",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: INVENTORY_FILES,
     },
     ModuleInfo {
         name: "tasks",
@@ -963,6 +982,25 @@ mod tests {
         let project = TempProject::new("basic");
         assert!(install_module(&project.0, "rate_limit").is_err());
         assert!(!project.0.join("src/modules/rate_limit.rs").exists());
+    }
+
+    #[test]
+    fn inventory_installs_with_auth() {
+        let project = TempProject::new("postgres");
+        let installed = install_module(&project.0, "inventory").expect("install");
+        assert_eq!(installed, ["auth", "inventory"]);
+        assert!(project.0.join("src/modules/inventory.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000006_create_inventory.sql")
+            .is_file());
+    }
+
+    #[test]
+    fn inventory_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "inventory").is_err());
+        assert!(!project.0.join("src/modules/inventory.rs").exists());
     }
 
     #[test]
