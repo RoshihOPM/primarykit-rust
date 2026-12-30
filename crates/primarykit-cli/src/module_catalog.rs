@@ -161,6 +161,19 @@ static OWNED_RECORDS_FILES: &[ModuleFile] = &[
     },
 ];
 
+static ORGANIZATIONS_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/organizations.rs",
+        source: include_str!("../../../modules/organizations/organizations.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000003_create_organizations.sql",
+        source: include_str!(
+            "../../../modules/organizations/20261230000003_create_organizations.sql"
+        ),
+    },
+];
+
 static AUTH_SMTP_FILES: &[ModuleFile] = &[ModuleFile {
     path: "src/modules/auth_smtp.rs",
     source: include_str!("../../../modules/auth_smtp/auth_smtp.rs"),
@@ -354,6 +367,14 @@ pub static MODULES: &[ModuleInfo] = &[
         requires_postgres: true,
         cargo_dependencies: &[],
         files: OWNED_RECORDS_FILES,
+    },
+    ModuleInfo {
+        name: "organizations",
+        description: "Tenant organizations, role memberships and last-owner protection",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: ORGANIZATIONS_FILES,
     },
 ];
 
@@ -1013,6 +1034,25 @@ mod tests {
             .0
             .join("migrations/20261104000008_create_api_keys.sql")
             .is_file());
+    }
+
+    #[test]
+    fn organizations_install_with_auth() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "organizations").expect("install");
+        assert_eq!(added, ["auth", "organizations"]);
+        assert!(project.0.join("src/modules/organizations.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000003_create_organizations.sql")
+            .is_file());
+    }
+
+    #[test]
+    fn organizations_reject_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "organizations").is_err());
+        assert!(!project.0.join("src/modules/organizations.rs").exists());
     }
 
     #[test]
