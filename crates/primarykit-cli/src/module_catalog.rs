@@ -257,6 +257,17 @@ static IDEMPOTENCY_FILES: &[ModuleFile] = &[
     },
 ];
 
+static ORDERS_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/orders.rs",
+        source: include_str!("../../../modules/orders/orders.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000007_create_orders.sql",
+        source: include_str!("../../../modules/orders/20261230000007_create_orders.sql"),
+    },
+];
+
 static TASK_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "src/modules/tasks.rs",
@@ -400,6 +411,15 @@ pub static MODULES: &[ModuleInfo] = &[
             "uuid = { version = \"1\", features = [\"v4\"] }",
         ],
         files: TASK_FILES,
+    },
+    ModuleInfo {
+        name: "orders",
+        description:
+            "Owner-scoped order snapshots with server-computed totals and guarded status transitions",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: ORDERS_FILES,
     },
     ModuleInfo {
         name: "owned_records",
@@ -1125,6 +1145,25 @@ mod tests {
         let project = TempProject::new("basic");
         assert!(install_module(&project.0, "idempotency").is_err());
         assert!(!project.0.join("src/modules/idempotency.rs").exists());
+    }
+
+    #[test]
+    fn orders_install_with_auth() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "orders").expect("install");
+        assert_eq!(added, ["auth", "orders"]);
+        assert!(project.0.join("src/modules/orders.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000007_create_orders.sql")
+            .is_file());
+    }
+
+    #[test]
+    fn orders_reject_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "orders").is_err());
+        assert!(!project.0.join("src/modules/orders.rs").exists());
     }
 
     #[test]
