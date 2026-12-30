@@ -32,6 +32,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | webhooks | postgres | none | Signed inbound webhook receipts and durable outbound delivery |
 | idempotency | postgres | none | Command replay receipts committed with the caller's transaction |
 | tasks | basic / postgres | none | Durable RabbitMQ worker with retries, DLQ and shutdown |
+| catalog | postgres | none | Tenant categories and SKU products, integer minor-unit prices, keyset lists |
 
 In a generated application's Rust code, import items through the library
 crate's public modules, for example:
@@ -565,3 +566,58 @@ memberships (removal deletes the row), rename/delete/deactivate APIs, HTTP
 routes and extractors, automatic audit events, queryset-style scoping helpers,
 rbac role synchronisation, listing a user's organizations, statistics, UUID
 identifiers, a database trigger for the last-owner rule and custom roles.
+
+## Catalog (categories and products)
+
+```sh
+primarykit add catalog --project ./my-service
+```
+
+Tenant-scoped categories and products. One product is one SKU with one current
+list price. The module has no module dependencies and no HTTP routes.
+
+API: `create_category`, `set_category_active`, `list_categories`,
+`create_product`, `update_product`, `set_product_active`, `get_product`,
+`get_product_by_sku`, `list_products`, `quote` and `normalize_sku`. Commands
+take your transaction and never commit: commit on `Ok`, roll back on any `Err`
+(`SlugTaken` and `SkuTaken` leave the transaction usable). Lists return at most
+100 rows ordered by id; pass the last id to get the next page.
+
+- A SKU is trimmed and ASCII-uppercased, then must match
+  `^[A-Z0-9][A-Z0-9._-]{0,79}$`. It is unique per tenant and immutable, and is
+  the key shared with inventory and orders.
+- Money is an `i64` in minor units, `0..=MAX_PRICE_MINOR`. The currency is
+  checked for shape only (three uppercase letters), not against ISO 4217.
+- The module checks no membership or role. Derive `tenant_id` from trusted data
+  and decide who may write. `active_only` is your authorisation decision, and
+  `get_product*` also return inactive products.
+- `quote` returns current prices of active products in active categories, in
+  input order, for 1 to 100 distinct SKUs. It fails closed: one unavailable SKU
+  makes the whole call `NotFound`. It takes no locks, and you must check that
+  all lines use one currency.
+
+With inventory and orders (the modules do not depend on each other; your
+application joins them by tenant id and SKU):
+
+```rust
+let mut tx = pool.begin().await?;
+// authorise: e.g. organizations::access_in_tx(&mut tx, actor, tenant); optional idempotency::begin
+let quotes = catalog::quote(&mut tx, tenant, &skus).await?;            // no locks; check one currency
+let order = orders::place(&mut tx, tenant, actor, &new_order).await?;   // unit prices copied from quotes
+inventory::reserve(&mut tx, tenant, actor, &format!("order:{}", order.id), &stock_lines).await?;
+tx.commit().await?;                                                     // any Err: roll back everything
+```
+
+Cancel with `orders::cancel`, then
+`inventory::release_reservation(.., "order:<id>")`. Fulfil with
+`orders::transition(.., Fulfilled)`, then `inventory::commit_reservation`. Lock
+order across modules: organization row, idempotency receipt, order row, then
+inventory (reservation header, warehouses ascending, balances ascending).
+Catalog takes no locks in this flow.
+
+Not included: typed attributes, variants, multiple prices or price lists,
+discounts, taxes, price history, currency conversion or ISO 4217 validation,
+changing a SKU or category, deletion (deactivate instead), per-user catalogs
+(use a tenant id per scope), role checks and audit events, search, other sort
+orders, totals and offset pagination, images and attachments, HTTP routes and
+request serializers, stock levels, order creation, and optimistic concurrency.
