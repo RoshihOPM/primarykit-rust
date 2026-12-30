@@ -343,13 +343,15 @@ pub async fn set_product_active(
     if !valid_tenant_id(tenant_id) || product_id <= 0 {
         return Err(CatalogError::InvalidInput);
     }
-    let updated =
-        sqlx::query("UPDATE catalog_products SET is_active = $3 WHERE id = $1 AND tenant_id = $2")
-            .bind(product_id)
-            .bind(tenant_id)
-            .bind(active)
-            .execute(&mut **tx)
-            .await?;
+    let updated = sqlx::query(
+        "UPDATE catalog_products SET is_active = $3, updated_at = clock_timestamp() \
+         WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(product_id)
+    .bind(tenant_id)
+    .bind(active)
+    .execute(&mut **tx)
+    .await?;
     if updated.rows_affected() == 0 {
         return Err(CatalogError::NotFound);
     }
@@ -805,6 +807,16 @@ mod tests {
             let product = product_in(&pool, &t, category.id, sku, price).await;
             assert_eq!(stored(&pool, product.id).await.5, price);
         }
+        // With several products in the tenant, the lookup must select by SKU.
+        let max = get_product_by_sku(&pool, &t, "max").await.expect("get");
+        assert_eq!(
+            max.map(|p| (p.sku, p.price_minor)),
+            Some(("MAX".to_string(), MAX_PRICE_MINOR))
+        );
+        assert_eq!(
+            get_product_by_sku(&pool, &t, "MISSING").await.expect("get"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -993,6 +1005,31 @@ mod tests {
             set_category_active(&mut tx, &t, i64::MAX, true).await,
             Err(CatalogError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn activation_changes_set_updated_at() {
+        let Some(pool) = pool().await else { return };
+        let t = tenant();
+        let category = category_in(&pool, &t, "drinks").await;
+        let product = product_in(&pool, &t, category.id, "TEA", 1).await;
+        for active in [false, true] {
+            // Backdate, so the check does not depend on clock resolution.
+            sqlx::query("UPDATE catalog_products SET updated_at = 'epoch' WHERE id = $1")
+                .bind(product.id)
+                .execute(&pool)
+                .await
+                .expect("backdate");
+            product_active(&pool, &t, product.id, active).await;
+            let touched: bool = sqlx::query_scalar(
+                "SELECT updated_at >= created_at FROM catalog_products WHERE id = $1",
+            )
+            .bind(product.id)
+            .fetch_one(&pool)
+            .await
+            .expect("updated_at");
+            assert!(touched, "set_product_active({active}) must set updated_at");
+        }
     }
 
     #[tokio::test]

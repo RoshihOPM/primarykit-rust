@@ -591,6 +591,9 @@ take your transaction and never commit: commit on `Ok`, roll back on any `Err`
 - The module checks no membership or role. Derive `tenant_id` from trusted data
   and decide who may write. `active_only` is your authorisation decision, and
   `get_product*` also return inactive products.
+- `update_product` and `set_product_active` set the product's `updated_at`
+  column (not returned by the API). `set_category_active` does not change the
+  `updated_at` of the category's products.
 - `quote` returns current prices of active products in active categories, in
   input order, for 1 to 100 distinct SKUs. It fails closed: one unavailable SKU
   makes the whole call `NotFound`. It takes no locks, and you must check that
