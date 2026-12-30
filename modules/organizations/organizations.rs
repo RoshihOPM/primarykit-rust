@@ -818,8 +818,25 @@ mod tests {
                 .is_none());
         }
         let inactive = member(&pool, &tenant, owner, Role::Admin).await;
+        let plain = member(&pool, &tenant, owner, Role::Member).await;
         deactivate(&pool, inactive).await;
         assert_eq!(role_of(&pool, inactive, &tenant).await, None);
+
+        // A principal obtained before deactivation cannot run commands either.
+        let before = state(&pool, &tenant).await;
+        assert!(matches!(
+            add(&pool, inactive, &tenant, stranger.id, Role::Member).await,
+            Err(OrgError::NotFound)
+        ));
+        assert!(matches!(
+            change(&pool, inactive, &tenant, plain.id, Role::Manager).await,
+            Err(OrgError::NotFound)
+        ));
+        assert!(matches!(
+            remove(&pool, inactive, &tenant, plain.id).await,
+            Err(OrgError::NotFound)
+        ));
+        assert_eq!(state(&pool, &tenant).await, before);
 
         sqlx::query("UPDATE organizations SET is_active = FALSE WHERE tenant_id = $1")
             .bind(&tenant)
@@ -866,6 +883,51 @@ mod tests {
                 Err(OrgError::NotFound)
             ));
         }
+        assert_eq!(state(&pool, &tenant_b).await, before);
+    }
+
+    /// A user of two organizations: commands in one never read or write the
+    /// membership in the other.
+    #[tokio::test]
+    async fn membership_commands_are_scoped_to_one_tenant() {
+        let Some(pool) = pool().await else { return };
+        let (tenant_a, owner_a) = org(&pool).await;
+        let (tenant_b, owner_b) = org(&pool).await;
+        let shared = member(&pool, &tenant_b, owner_b, Role::Admin).await;
+        let before = state(&pool, &tenant_b).await;
+
+        // Not yet a member of A, whatever their role in B.
+        assert!(matches!(
+            change(&pool, owner_a, &tenant_a, shared.id, Role::Member).await,
+            Err(OrgError::NotFound)
+        ));
+        assert!(matches!(
+            remove(&pool, owner_a, &tenant_a, shared.id).await,
+            Err(OrgError::NotFound)
+        ));
+        assert_eq!(state(&pool, &tenant_b).await, before);
+
+        add(&pool, owner_a, &tenant_a, shared.id, Role::Member)
+            .await
+            .expect("membership in B does not make them a member of A");
+        assert_eq!(role_of(&pool, shared, &tenant_a).await, Some(Role::Member));
+        assert_eq!(state(&pool, &tenant_b).await, before);
+        let candidate = user(&pool).await;
+        assert!(matches!(
+            add(&pool, shared, &tenant_a, candidate.id, Role::Member).await,
+            Err(OrgError::Forbidden)
+        ));
+
+        change(&pool, owner_a, &tenant_a, shared.id, Role::Manager)
+            .await
+            .expect("change in A");
+        assert_eq!(role_of(&pool, shared, &tenant_a).await, Some(Role::Manager));
+        assert_eq!(state(&pool, &tenant_b).await, before);
+
+        remove(&pool, owner_a, &tenant_a, shared.id)
+            .await
+            .expect("remove from A");
+        assert_eq!(role_of(&pool, shared, &tenant_a).await, None);
         assert_eq!(state(&pool, &tenant_b).await, before);
     }
 
