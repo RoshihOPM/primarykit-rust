@@ -12,7 +12,9 @@
 //!   identities. Identity must come from trusted data, never from a raw
 //!   `X-Forwarded-For` header.
 //! - A window's expiry is fixed when it opens, so a changed `window_seconds`
-//!   applies from the next window.
+//!   applies from the next window. After a window is shortened,
+//!   `retry_after_seconds` is capped at the new length and can understate the
+//!   wait until buckets opened with the old length expire.
 //! - Fixed window: up to 2x the limit can pass across a window boundary. Each
 //!   check writes a row, so this is not an edge or DDoS limiter.
 //! - [`purge_expired`] may race with `check`; a deleted bucket is re-inserted.
@@ -136,7 +138,8 @@ fn decide(hits: i32, seconds_left: i64, limit: Limit) -> Decision {
     match u32::try_from(spare) {
         Ok(remaining) => Decision::Allowed { remaining },
         // A statement that waited on the row lock can be older than the window
-        // it joins, so the database value is bounded to the window here.
+        // it joins, so the database value is bounded to the call's window. After
+        // a window is shortened this understates an older bucket's real wait.
         Err(_) => Decision::Limited {
             retry_after_seconds: u64::try_from(seconds_left)
                 .unwrap_or(1)
@@ -151,11 +154,14 @@ pub async fn purge_expired(pool: &PgPool, batch: i64) -> Result<u64, RateLimitEr
     if !(1..=MAX_PURGE_BATCH).contains(&batch) {
         return Err(RateLimitError::InvalidInput);
     }
+    // MATERIALIZED runs the locking LIMIT once. As an IN subquery, stale planner
+    // statistics can re-run it per row and delete more than `batch`.
     let result = sqlx::query(
-        "DELETE FROM rate_limit_buckets WHERE key_hash IN (\
+        "WITH doomed AS MATERIALIZED (\
            SELECT key_hash FROM rate_limit_buckets \
            WHERE expires_at < statement_timestamp() \
-           ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)",
+           ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED) \
+         DELETE FROM rate_limit_buckets AS b USING doomed WHERE b.key_hash = doomed.key_hash",
     )
     .bind(batch)
     .execute(pool)
@@ -204,6 +210,56 @@ mod tests {
             .fetch_optional(pool)
             .await
             .expect("hits")
+    }
+
+    /// The stored expiry as exact text, and the seconds left until it.
+    async fn stored_expiry(pool: &PgPool, scope: &str, identity: &str) -> (String, f64) {
+        sqlx::query_as(
+            "SELECT expires_at::TEXT, \
+             EXTRACT(EPOCH FROM (expires_at - statement_timestamp()))::DOUBLE PRECISION \
+             FROM rate_limit_buckets WHERE key_hash = $1",
+        )
+        .bind(key_hash(scope, identity))
+        .fetch_one(pool)
+        .await
+        .expect("expiry")
+    }
+
+    /// Purging is table-wide, so purge tests get a temporary table that shadows
+    /// the shared one on their single connection. Autovacuum never analyzes it.
+    async fn private_table_pool() -> Option<PgPool> {
+        let shared = test_pool().await?;
+        shared.close().await;
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect(&url)
+            .await
+            .expect("test database");
+        sqlx::query(
+            "CREATE TEMPORARY TABLE rate_limit_buckets (LIKE rate_limit_buckets INCLUDING ALL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("private table");
+        Some(pool)
+    }
+
+    /// Opens a bucket and moves its expiry to `day`, far in the past.
+    async fn expired_bucket(pool: &PgPool, identity: &str, day: u32) {
+        attempt(pool, "purge", identity, limit(5, 60)).await;
+        sqlx::query(
+            "UPDATE rate_limit_buckets \
+             SET expires_at = TIMESTAMPTZ '2000-01-01' + $2 * INTERVAL '1 day' \
+             WHERE key_hash = $1",
+        )
+        .bind(key_hash("purge", identity))
+        .bind(i64::from(day))
+        .execute(pool)
+        .await
+        .expect("expire");
     }
 
     #[test]
@@ -325,6 +381,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn window_length_is_applied_and_expiry_is_fixed_when_opened() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let identity = unique("fixed-expiry");
+        attempt(&pool, "login", &identity, limit(2, 60)).await;
+        let (opened_until, seconds_left) = stored_expiry(&pool, "login", &identity).await;
+        assert!(
+            seconds_left > 50.0 && seconds_left <= 60.0,
+            "{seconds_left}"
+        );
+
+        // One allowed and several denied calls, some with another window length.
+        for window in [3600, 60, 3600] {
+            attempt(&pool, "login", &identity, limit(2, window)).await;
+            assert_eq!(
+                stored_expiry(&pool, "login", &identity).await.0,
+                opened_until
+            );
+        }
+        // Documented caveat: a shortened window understates the real wait.
+        assert_eq!(
+            attempt(&pool, "login", &identity, limit(2, 1)).await,
+            Decision::Limited {
+                retry_after_seconds: 1
+            }
+        );
+        let (still_until, seconds_left) = stored_expiry(&pool, "login", &identity).await;
+        assert_eq!(still_until, opened_until);
+        assert!(seconds_left > 50.0, "{seconds_left}");
+    }
+
+    #[tokio::test]
     async fn window_expiry_resets_counter() {
         let Some(pool) = test_pool().await else {
             return;
@@ -346,14 +435,11 @@ mod tests {
             attempt(&pool, "login", &identity, two).await,
             Decision::Allowed { remaining: 1 }
         );
-        let in_future: bool = sqlx::query_scalar(
-            "SELECT expires_at > statement_timestamp() FROM rate_limit_buckets WHERE key_hash = $1",
-        )
-        .bind(key_hash("login", &identity))
-        .fetch_one(&pool)
-        .await
-        .expect("expiry");
-        assert!(in_future);
+        let (_, seconds_left) = stored_expiry(&pool, "login", &identity).await;
+        assert!(
+            seconds_left > 50.0 && seconds_left <= 60.0,
+            "{seconds_left}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -395,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn purge_validates_batch_and_removes_only_expired() {
-        let Some(pool) = test_pool().await else {
+        let Some(pool) = private_table_pool().await else {
             return;
         };
         for batch in [0, 10_001] {
@@ -406,20 +492,47 @@ mod tests {
         }
         let expired = unique("purge-expired");
         let live = unique("purge-live");
-        attempt(&pool, "purge", &expired, limit(5, 60)).await;
+        expired_bucket(&pool, &expired, 0).await;
         attempt(&pool, "purge", &live, limit(5, 60)).await;
-        // Far in the past, so it sorts first even if other expired rows exist.
-        sqlx::query(
-            "UPDATE rate_limit_buckets SET expires_at = TIMESTAMPTZ '2000-01-01' \
-             WHERE key_hash = $1",
-        )
-        .bind(key_hash("purge", &expired))
-        .execute(&pool)
-        .await
-        .expect("expire");
-        purge_expired(&pool, 1000).await.expect("purge");
+        assert_eq!(purge_expired(&pool, 1000).await.expect("purge"), 1);
         assert_eq!(stored_hits(&pool, "purge", &expired).await, None);
         assert_eq!(stored_hits(&pool, "purge", &live).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_at_most_batch_oldest_first() {
+        let Some(pool) = private_table_pool().await else {
+            return;
+        };
+        let newer = unique("purge-newer");
+        let oldest = unique("purge-oldest");
+        expired_bucket(&pool, &newer, 1).await;
+        expired_bucket(&pool, &oldest, 0).await;
+        assert_eq!(purge_expired(&pool, 1).await.expect("purge"), 1);
+        assert_eq!(stored_hits(&pool, "purge", &oldest).await, None);
+        assert_eq!(stored_hits(&pool, "purge", &newer).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_to_batch_with_stale_statistics() {
+        let Some(pool) = private_table_pool().await else {
+            return;
+        };
+        expired_bucket(&pool, &unique("stale-first"), 0).await;
+        // The planner now believes the table holds a single row.
+        sqlx::query("ANALYZE rate_limit_buckets")
+            .execute(&pool)
+            .await
+            .expect("analyze");
+        for day in 1..=20 {
+            expired_bucket(&pool, &unique("stale-more"), day).await;
+        }
+        assert_eq!(purge_expired(&pool, 1).await.expect("purge"), 1);
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(left, 20);
     }
 
     #[tokio::test]

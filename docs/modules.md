@@ -301,6 +301,8 @@ Call `check` with the pool, outside business transactions, so that an attempt
 still counts when the business work rolls back. Denied calls count too. A
 window's expiry is fixed when it opens; a changed window length applies from
 the next window.
+After you shorten a window, `retry_after_seconds` is capped at the new length,
+so it can understate the wait until buckets opened with the old length expire.
 
 This is a fixed window: a client can spend up to **2x the limit** across a
 window boundary. Each check is one database write, so use it for account and
