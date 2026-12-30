@@ -1,15 +1,18 @@
-# Development only: replace credentials and database configuration in production.
+# Development only: PostgreSQL and the API with local default credentials.
+# Override them in .env (see .env.example). For servers use compose.prod.yaml.
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     environment:
-      POSTGRES_USER: primarykit
-      POSTGRES_PASSWORD: primarykit_dev_only
-      POSTGRES_DB: primarykit
+      POSTGRES_USER: ${POSTGRES_USER:-primarykit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-primarykit_dev_only}
+      POSTGRES_DB: ${POSTGRES_DB:-primarykit}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U primarykit -d primarykit"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -17,10 +20,10 @@ services:
   api:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
     environment:
-      DATABASE_URL: postgres://primarykit:primarykit_dev_only@postgres:5432/primarykit
-      RUST_LOG: info
+      DATABASE_URL: postgres://${POSTGRES_USER:-primarykit}:${POSTGRES_PASSWORD:-primarykit_dev_only}@postgres:5432/${POSTGRES_DB:-primarykit}
+      RUST_LOG: ${RUST_LOG:-info}
     depends_on:
       postgres:
         condition: service_healthy

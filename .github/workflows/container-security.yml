@@ -77,7 +77,7 @@ jobs:
             docker network create "$network"
             db_id="$(docker run --detach --name primarykit-ci-db --network "$network" \
               -e POSTGRES_USER=primarykit -e POSTGRES_PASSWORD=primarykit_dev_only \
-              -e POSTGRES_DB=primarykit_ci postgres:16-alpine)"
+              -e POSTGRES_DB=primarykit_ci postgres:17-alpine)"
             for attempt in {1..30}; do
               if docker exec "$db_id" pg_isready -h 127.0.0.1 -U primarykit -d primarykit_ci >/dev/null 2>&1; then
                 break

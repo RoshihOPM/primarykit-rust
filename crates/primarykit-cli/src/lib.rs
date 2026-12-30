@@ -71,6 +71,10 @@ const POSTGRES_TEMPLATES: &[(&str, &str)] = &[
         include_str!("../../../templates/postgres/compose.yaml"),
     ),
     (
+        "compose.prod.yaml",
+        include_str!("../../../templates/postgres/compose.prod.yaml"),
+    ),
+    (
         "README.md",
         include_str!("../../../templates/postgres/README.md"),
     ),
@@ -234,7 +238,13 @@ mod tests {
         assert!(output
             .join("migrations/20261103000000_create_examples.sql")
             .is_file());
-        assert!(output.join("compose.yaml").is_file());
+        let compose = fs::read_to_string(output.join("compose.yaml")).expect("compose");
+        assert!(compose.contains("127.0.0.1:${POSTGRES_PORT:-5432}:5432"));
+        let production =
+            fs::read_to_string(output.join("compose.prod.yaml")).expect("production compose");
+        assert!(production.contains("${POSTGRES_PASSWORD:?"));
+        assert!(!production.contains("primarykit_dev_only"));
+        assert!(!production.contains(":5432:5432"));
         let dockerfile = fs::read_to_string(output.join("Dockerfile")).expect("dockerfile");
         assert_eq!(dockerfile.matches("@sha256:").count(), 2);
         assert!(dockerfile.contains("cargo build --locked --release"));
