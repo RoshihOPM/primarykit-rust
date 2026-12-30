@@ -160,6 +160,19 @@ static AUTH_SMTP_FILES: &[ModuleFile] = &[ModuleFile {
     source: include_str!("../../../modules/auth_smtp/auth_smtp.rs"),
 }];
 
+static RATE_LIMIT_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/rate_limit.rs",
+        source: include_str!("../../../modules/rate_limit/rate_limit.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000002_create_rate_limit_buckets.sql",
+        source: include_str!(
+            "../../../modules/rate_limit/20261230000002_create_rate_limit_buckets.sql"
+        ),
+    },
+];
+
 static WEBHOOK_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "src/modules/webhooks.rs",
@@ -263,6 +276,14 @@ pub static MODULES: &[ModuleInfo] = &[
             "url = \"2.5\"",
         ],
         files: AUTH_SMTP_FILES,
+    },
+    ModuleInfo {
+        name: "rate_limit",
+        description: "PostgreSQL fixed-window rate limiter shared by all instances",
+        dependencies: &[],
+        requires_postgres: true,
+        cargo_dependencies: &["sha2 = \"0.10\"", "thiserror = \"2\""],
+        files: RATE_LIMIT_FILES,
     },
     ModuleInfo {
         name: "webhooks",
@@ -787,6 +808,28 @@ mod tests {
         let project = TempProject::new("basic");
         assert!(install_module(&project.0, "auth_smtp").is_err());
         assert!(!project.0.join("src/modules/auth_smtp.rs").exists());
+    }
+
+    #[test]
+    fn rate_limit_installs_on_postgres_with_migration() {
+        let project = TempProject::new("postgres");
+        let installed = install_module(&project.0, "rate_limit").expect("install");
+        assert_eq!(installed, ["rate_limit"]);
+        assert!(project.0.join("src/modules/rate_limit.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000002_create_rate_limit_buckets.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("sha2 = \"0.10\""));
+        assert!(manifest.contains("thiserror = \"2\""));
+    }
+
+    #[test]
+    fn rate_limit_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "rate_limit").is_err());
+        assert!(!project.0.join("src/modules/rate_limit.rs").exists());
     }
 
     #[test]

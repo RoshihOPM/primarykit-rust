@@ -25,6 +25,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | api_keys | postgres | permissions | One-time opaque tenant keys with live RBAC |
 | auth_http | postgres | auth | Identity API with encrypted transactional outbox |
 | auth_smtp | postgres | auth_http | TLS-only SMTP delivery callback |
+| rate_limit | postgres | none | Shared fixed-window limiter with hashed keys, fail closed |
 | owned_records | postgres | permissions | Tenant and owner-aware SQL access |
 | webhooks | postgres | none | Signed inbound webhook receipts and durable outbound delivery |
 | tasks | basic / postgres | none | Durable RabbitMQ worker with retries, DLQ and shutdown |
@@ -269,6 +270,48 @@ See `docs/identity-operations.md` for a worker integration example and
 Nginx ingress rules. SMTP provider credentials must be provisioned separately;
 this adapter never registers with or configures an external provider.
 
+
+## Shared rate limiting
+
+Install in a generated PostgreSQL application:
+
+    primarykit add rate_limit --project ./db_api
+
+All application instances sharing the database share the same counters; no
+Redis or other new infrastructure is needed. Build a limit once and check it
+before the protected action:
+
+    use inventory_api::modules::rate_limit::{self, Decision, Limit};
+
+    let limit = Limit::new(5, 900)?;
+    match rate_limit::check(&pool, "login", &account_id, limit).await {
+        Ok(Decision::Allowed { .. }) => { /* continue */ }
+        Ok(Decision::Limited { retry_after_seconds }) => { /* 429 + Retry-After */ }
+        Err(_) => { /* deny with 503 */ }
+    }
+
+**Fail closed:** treat every error as a denial, never as permission. A scope
+is 1-100 ASCII letters, digits or `: _ . / -`; an identity is 1-512 bytes.
+Only the SHA-256 digest of scope and identity is stored; do not log identities.
+The identity must come from trusted data such as an authenticated account or
+a verified peer address. Never use a raw `X-Forwarded-For` header without
+explicit proxy trust configuration.
+
+Call `check` with the pool, outside business transactions, so that an attempt
+still counts when the business work rolls back. Denied calls count too. A
+window's expiry is fixed when it opens; a changed window length applies from
+the next window.
+
+This is a fixed window: a client can spend up to **2x the limit** across a
+window boundary. Each check is one database write, so use it for account and
+abuse limits. It is **not an edge or DDoS limiter**; keep ingress limits.
+
+Schedule `rate_limit::purge_expired(&pool, batch)` (batch 1-10000) from an
+application-owned periodic job, or expired rows accumulate. The module runs no
+background worker and mounts no middleware or routes.
+
+The built-in identity limiter of `auth_http` is independent: it keeps its own
+table and limits, and installing this module does not change it.
 
 ## Portable webhooks
 
