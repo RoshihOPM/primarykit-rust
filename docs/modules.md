@@ -129,6 +129,15 @@ authentication, business queries still need to enforce actual tenant and
 resource ownership. Sessions must be revalidated for each incoming request.
 
 
+Installing `auth` also appends `opt-level = 3` development profiles for `argon2`
+and `blake2` to `Cargo.toml`, unless you already define them. This speeds up
+tests and local logins only: hashing parameters and release builds are
+unchanged. Projects that installed `auth` earlier can add the same
+`[profile.dev.package.argon2]` and `[profile.dev.package.blake2]` entries by hand.
+
+Database tests return early when `DATABASE_URL` is unset, so a green
+`cargo test` without it does **not** cover PostgreSQL behavior.
+
 ## Optional HTTP identity flows
 
 Install the portable Axum module in a PostgreSQL project:

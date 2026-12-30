@@ -9,6 +9,8 @@ const MODULE_START: &str = "// primarykit:modules:start\n";
 const MODULE_END: &str = "// primarykit:modules:end\n";
 const DEPENDENCIES_START: &str = "# primarykit:dependencies:start\n";
 const DEPENDENCIES_END: &str = "# primarykit:dependencies:end\n";
+/// Unoptimized Argon2id takes seconds per hash in `cargo test` and local logins.
+const HASHING_CRATES: &[&str] = &["argon2", "blake2"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,6 +327,21 @@ fn managed_dependencies(modules: &[String]) -> String {
     source
 }
 
+/// Optimize only the password-hashing crates in development builds. Release
+/// builds, hashing parameters and existing user-defined profiles are untouched.
+fn with_hashing_profiles(mut manifest: String) -> String {
+    for name in HASHING_CRATES {
+        let header = format!("[profile.dev.package.{name}]");
+        if !manifest.contains(&header) {
+            if !manifest.ends_with('\n') {
+                manifest.push('\n');
+            }
+            manifest.push_str(&format!("\n{header}\nopt-level = 3\n"));
+        }
+    }
+    manifest
+}
+
 pub fn origin_json(template: &str) -> io::Result<String> {
     let origin = ProjectOrigin::new(template);
     encode_origin(&origin)
@@ -536,7 +553,13 @@ pub fn install_module(project: &Path, module_name: &str) -> io::Result<Vec<Strin
                 "missing or modified managed Cargo dependencies block; refusing to edit manifest",
             ));
         }
-        Some(original_manifest.replacen(&old_dependencies_block, &new_dependencies_block, 1))
+        let updated =
+            original_manifest.replacen(&old_dependencies_block, &new_dependencies_block, 1);
+        if installed.iter().any(|name| name == "auth") {
+            Some(with_hashing_profiles(updated))
+        } else {
+            Some(updated)
+        }
     };
     let new_registration =
         original_registration.replacen(&old_block, &managed_block(&origin.modules), 1);
@@ -711,6 +734,39 @@ mod tests {
         assert!(manifest.contains("argon2 = \"0.5\""));
         assert!(manifest.contains("thiserror = \"2\""));
         assert_eq!(manifest.matches("argon2 =").count(), 1);
+    }
+
+    #[test]
+    fn auth_adds_hashing_profiles_once_and_other_modules_do_not() {
+        let project = TempProject::new("postgres");
+        let manifest = project.0.join("Cargo.toml");
+        install_module(&project.0, "audit").expect("install audit");
+        assert!(!fs::read_to_string(&manifest)
+            .expect("manifest")
+            .contains("[profile."));
+
+        install_module(&project.0, "auth").expect("install auth");
+        install_module(&project.0, "auth_http").expect("install auth_http");
+        let updated = fs::read_to_string(&manifest).expect("manifest");
+        for name in HASHING_CRATES {
+            let header = format!("[profile.dev.package.{name}]\nopt-level = 3\n");
+            assert_eq!(updated.matches(&header).count(), 1);
+        }
+    }
+
+    #[test]
+    fn auth_preserves_user_defined_hashing_profile() {
+        let project = TempProject::new("postgres");
+        let manifest = project.0.join("Cargo.toml");
+        let custom = "\n[profile.dev.package.argon2]\nopt-level = 1\n";
+        let original = fs::read_to_string(&manifest).expect("manifest");
+        fs::write(&manifest, format!("{original}{custom}")).expect("custom profile");
+
+        install_module(&project.0, "auth").expect("install auth");
+        let updated = fs::read_to_string(&manifest).expect("manifest");
+        assert!(updated.contains(custom));
+        assert_eq!(updated.matches("[profile.dev.package.argon2]").count(), 1);
+        assert_eq!(updated.matches("[profile.dev.package.blake2]").count(), 1);
     }
 
     #[test]
