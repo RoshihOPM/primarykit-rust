@@ -54,6 +54,10 @@ static PAGINATION_FILES: &[ModuleFile] = &[ModuleFile {
     path: "src/modules/pagination.rs",
     source: include_str!("../../../modules/pagination/pagination.rs"),
 }];
+static FEATURE_FLAGS_FILES: &[ModuleFile] = &[ModuleFile {
+    path: "src/modules/feature_flags.rs",
+    source: include_str!("../../../modules/feature_flags/feature_flags.rs"),
+}];
 static AUDIT_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "src/modules/audit.rs",
@@ -206,6 +210,14 @@ pub static MODULES: &[ModuleInfo] = &[
         requires_postgres: false,
         cargo_dependencies: &[],
         files: PAGINATION_FILES,
+    },
+    ModuleInfo {
+        name: "feature_flags",
+        description: "Deployment-local typed feature flags, off by default",
+        dependencies: &[],
+        requires_postgres: false,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: FEATURE_FLAGS_FILES,
     },
     ModuleInfo {
         name: "audit",
@@ -660,6 +672,29 @@ mod tests {
             fs::read_to_string(project.0.join("src/modules/pagination.rs")).expect("read"),
             "user code"
         );
+    }
+
+    #[test]
+    fn feature_flags_install_in_basic_template_without_database() {
+        let project = TempProject::new("basic");
+        assert_eq!(
+            install_module(&project.0, "feature_flags").expect("install"),
+            ["feature_flags"]
+        );
+        assert!(project.0.join("src/modules/feature_flags.rs").is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("thiserror = \"2\""));
+        assert!(!project.0.join("migrations").exists());
+    }
+
+    #[test]
+    fn feature_flags_install_in_postgres_template() {
+        let project = TempProject::new("postgres");
+        assert_eq!(
+            install_module(&project.0, "feature_flags").expect("install"),
+            ["feature_flags"]
+        );
+        assert!(project.0.join("src/modules/feature_flags.rs").is_file());
     }
 
     #[test]

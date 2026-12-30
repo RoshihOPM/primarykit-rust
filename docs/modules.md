@@ -19,6 +19,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 |---|---|---|---|
 | api_errors | basic / postgres | none | Typed safe JSON HTTP error responses |
 | pagination | basic / postgres | api_errors | Validated page/per_page and SQL offsets |
+| feature_flags | basic / postgres | none | Deployment-local typed flags from FEATURE_FLAGS, off by default |
 | audit | postgres | none | Transactional audit writer with append-only PostgreSQL triggers |
 | auth | postgres | none | Argon2id passwords, opaque revocable/rotating sessions |
 | permissions | postgres | auth | Tenant-scoped deny-by-default RBAC |
@@ -94,6 +95,27 @@ See [audit outbox operations](audit-outbox.md) before deploying.
 For production systems, security review and integration testing are required
 before deploying generated modules.
 
+
+## Feature flags
+
+`feature_flags` provides deployment-local boolean flags. It needs no database,
+network access or migration, and works in the `basic` template.
+
+- Set `FEATURE_FLAGS` to a comma-separated list of `name=true` or `name=false`,
+  for example `FEATURE_FLAGS=beta_checkout=true,new_ui=false`. Names are lowercase
+  ASCII, start with a letter, and are at most 64 characters.
+- Every flag is off unless the deployment explicitly sets `name=true`.
+- Declare flags as `const` items with `Flag::new`, so an invalid name fails at
+  compile time: `const BETA_CHECKOUT: Flag = Flag::new("beta_checkout");`.
+- Load the configuration once at startup with `FeatureFlags::from_env()`. Fail
+  startup on error: invalid configuration is never partially applied or treated
+  as enabled.
+- Share the immutable `FeatureFlags` through `Arc` or `Clone` in application state.
+  Values never change at runtime, so changing a flag requires a restart.
+- Configured names the binary does not know are ignored. This lets old and new
+  binaries share one environment during rolling deploys.
+- Flags are deployment-wide. Never use them for authentication, authorization or
+  tenant isolation decisions. Use the permissions and auth modules for those.
 
 ## Authentication and authorization (initial modules)
 
