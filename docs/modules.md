@@ -24,6 +24,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | auth | postgres | none | Argon2id passwords, opaque revocable/rotating sessions |
 | permissions | postgres | auth | Tenant-scoped deny-by-default RBAC |
 | api_keys | postgres | permissions | One-time opaque tenant keys with live RBAC |
+| inventory | postgres | auth | Warehouses, append-only stock movements, non-negative balances, reservations |
 | auth_http | postgres | auth | Identity API with encrypted transactional outbox |
 | auth_smtp | postgres | auth_http | TLS-only SMTP delivery callback |
 | rate_limit | postgres | none | Shared fixed-window limiter with hashed keys, fail closed |
@@ -471,6 +472,78 @@ use an Authorization header behind TLS, and implement client-level limits.
 This is a portable backend module, not a complete HTTP key-management API.
 Applications must build their own audit trail, authorization middleware and
 administration UX; do not grant tenant-wide access based solely on key format.
+
+## Inventory (warehouses, stock and reservations)
+
+    primarykit add inventory --project ./db_api
+
+Installs `auth` if needed. No HTTP route is generated.
+
+API: `create_warehouse`, `set_warehouse_active`, `list_warehouses`, `receive`,
+`issue`, `reserve`, `release_reservation`, `commit_reservation`, `balance`,
+`list_balances`, `reservation`, `list_movements`, `normalize_sku`. Commands take
+the caller's transaction and never commit; reads take the pool and return at
+most 100 rows. **Roll back on any `Err`**: a failed command may already have
+written rows.
+
+Each warehouse holds one balance per SKU with `on_hand` and `reserved`
+(available = `on_hand - reserved`). SKUs are trimmed and upper-cased, and are
+not checked against any catalog. Quantities are whole units: at most 10^12 per
+line, 10^15 per balance, 100 lines per reservation.
+
+`tenant_id` (`^[a-z0-9][a-z0-9-]{0,79}$`) is trusted input. The module checks
+that the actor account is active, but no membership or role: derive the tenant
+from trusted data and authorise before calling.
+
+A reservation is identified by a caller-chosen `reference` such as `order:42`,
+unique per tenant for ever. That makes `reserve` naturally idempotent: a repeat
+gets `ReferenceTaken`, even after the first one was closed. It is released or
+committed as a whole, exactly once; closing also works after the warehouse was
+deactivated. `receive` and `issue` are not idempotent; wrap them with the
+`idempotency` module if requests can be retried.
+
+Invariants:
+
+- `0 <= reserved <= on_hand` for every balance, checked under a row lock and by
+  a table constraint. Reserved stock cannot be issued.
+- Balances equal the sums of their movements. Movements cannot be updated,
+  deleted or truncated (SQLSTATE 42501; table owners can disable the triggers).
+- Composite foreign keys keep balances, lines and movements in the tenant of
+  their warehouse or reservation.
+- An actor deactivated while a command is in flight is not blocked.
+
+Concurrency (designed for READ COMMITTED). Every command locks in one order:
+reservation header, then warehouses by ascending id (shared), then balances by
+ascending warehouse id and SKU bytes. Run **at most one inventory command per
+transaction**: several can deadlock with other transactions, in which case
+PostgreSQL aborts one with SQLSTATE 40P01 and the whole transaction should be
+retried.
+
+The modules do not depend on each other. An application that also installs
+`catalog` and `orders` joins them by tenant id and SKU:
+
+```rust
+let mut tx = pool.begin().await?;
+// authorise: e.g. organizations::access_in_tx(&mut tx, actor, tenant); optional idempotency::begin
+let quotes = catalog::quote(&mut tx, tenant, &skus).await?;            // no locks; check one currency
+let order = orders::place(&mut tx, tenant, actor, &new_order).await?;   // unit prices copied from quotes
+inventory::reserve(&mut tx, tenant, actor, &format!("order:{}", order.id), &stock_lines).await?;
+tx.commit().await?;                                                     // any Err: roll back everything
+```
+
+Cancel with `orders::cancel` then
+`inventory::release_reservation(.., "order:<id>")`; fulfil with
+`orders::transition(.., Fulfilled)` then `inventory::commit_reservation`. Lock
+order across modules: organization row, idempotency receipt, order row, then
+inventory.
+
+Left out: transfers between warehouses (one `issue` plus one `receive` in one
+transaction is not deadlock-safe; retry on 40P01), idempotency keys for
+`receive`/`issue`, partial release or commit, changing lines, reservation
+expiry, catalog checks, branches, per-warehouse grants and role checks,
+stocktake adjustments, lots, serial numbers, units, costs and valuation,
+backorders, audit events beyond the ledger, timestamps in returned structs,
+deletion of warehouses, balances or reservations, HTTP routes and statistics.
 
 ## RabbitMQ tasks (opt-in)
 
