@@ -243,11 +243,11 @@ async fn require_active(
     }
 }
 
+/// Share-lock an active warehouse until the transaction ends.
 async fn lock_warehouse(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
     warehouse_id: i64,
-    must_be_active: bool,
 ) -> Result<(), InventoryError> {
     let active: bool = sqlx::query_scalar(
         "SELECT is_active FROM inventory_warehouses \
@@ -258,7 +258,7 @@ async fn lock_warehouse(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(InventoryError::NotFound)?;
-    if must_be_active && !active {
+    if !active {
         return Err(InventoryError::InactiveWarehouse);
     }
     Ok(())
@@ -444,7 +444,7 @@ pub async fn receive(
 ) -> Result<Balance, InventoryError> {
     let sku = stock_input(tenant_id, warehouse_id, sku, quantity)?;
     require_active(tx, actor).await?;
-    lock_warehouse(tx, tenant_id, warehouse_id, true).await?;
+    lock_warehouse(tx, tenant_id, warehouse_id).await?;
     sqlx::query(
         "INSERT INTO inventory_balances (tenant_id, warehouse_id, sku) \
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -490,7 +490,7 @@ pub async fn issue(
 ) -> Result<Balance, InventoryError> {
     let sku = stock_input(tenant_id, warehouse_id, sku, quantity)?;
     require_active(tx, actor).await?;
-    lock_warehouse(tx, tenant_id, warehouse_id, true).await?;
+    lock_warehouse(tx, tenant_id, warehouse_id).await?;
     let (on_hand, reserved) = lock_balance(tx, tenant_id, warehouse_id, &sku)
         .await?
         .ok_or(InventoryError::Insufficient)?;
@@ -537,7 +537,7 @@ pub async fn reserve(
     .ok_or(InventoryError::ReferenceTaken)?;
     let warehouses: BTreeSet<i64> = lines.iter().map(|line| line.warehouse_id).collect();
     for warehouse_id in warehouses {
-        lock_warehouse(tx, tenant_id, warehouse_id, true).await?;
+        lock_warehouse(tx, tenant_id, warehouse_id).await?;
     }
     let mut stock = Vec::with_capacity(lines.len());
     for line in &lines {
@@ -1662,7 +1662,11 @@ mod tests {
     #[tokio::test]
     async fn inactive_warehouse_only_allows_closing() {
         let Some(pool) = pool().await else { return };
-        let (tenant, w, who) = setup(&pool).await;
+        let (tenant, open, who) = setup(&pool).await;
+        let w = warehouse(&pool, &tenant, "closing").await;
+        put(&pool, &tenant, who, open, "A", 1)
+            .await
+            .expect("receive");
         put(&pool, &tenant, who, w, "A", 5).await.expect("receive");
         for reference in ["r", "s"] {
             hold(&pool, &tenant, who, reference, &[line(w, "A", 1)])
@@ -1678,11 +1682,22 @@ mod tests {
             hold(&pool, &tenant, who, "t", &[line(w, "A", 1)])
                 .await
                 .err(),
+            // The inactive warehouse is not the first one locked.
+            hold(
+                &pool,
+                &tenant,
+                who,
+                "u",
+                &[line(open, "A", 1), line(w, "A", 1)],
+            )
+            .await
+            .err(),
         ];
         for result in results {
             assert!(matches!(result, Some(E::InactiveWarehouse)), "{result:?}");
         }
         assert_eq!(stored(&pool, w, "A").await, Some((5, 2)));
+        assert_eq!(stored(&pool, open, "A").await, Some((1, 0)));
         release(&pool, &tenant, who, "r").await.expect("release");
         ship(&pool, &tenant, who, "s").await.expect("commit");
         assert_eq!(stored(&pool, w, "A").await, Some((4, 0)));
@@ -1972,6 +1987,47 @@ mod tests {
             .execute(&mut *probe)
             .await
             .expect("B must still be free");
+        probe.rollback().await.expect("rollback");
+        holder.commit().await.expect("commit");
+        task.await.expect("join").expect("reserve");
+    }
+
+    /// While the lowest warehouse is held elsewhere, a command listing it last
+    /// must not have locked any later warehouse.
+    #[tokio::test]
+    async fn warehouses_are_locked_in_ascending_order() {
+        let Some(pool) = pool().await else { return };
+        let (tenant, low, who) = setup(&pool).await;
+        let high = warehouse(&pool, &tenant, "second").await;
+        assert!(low < high);
+        put(&pool, &tenant, who, low, "A", 1)
+            .await
+            .expect("receive");
+        put(&pool, &tenant, who, high, "A", 1)
+            .await
+            .expect("receive");
+        let mut holder = begin(&pool).await;
+        set_warehouse_active(&mut holder, &tenant, low, true)
+            .await
+            .expect("hold low");
+        let holder_pid = backend_pid(&mut holder).await;
+        let mut waiter = begin(&pool).await;
+        let waiter_pid = backend_pid(&mut waiter).await;
+        let task = tokio::spawn({
+            let tenant = tenant.clone();
+            async move {
+                let lines = [line(high, "A", 1), line(low, "A", 1)];
+                let result = reserve(&mut waiter, &tenant, who.actor, "r", &lines).await;
+                finish(waiter, result).await
+            }
+        });
+        wait_until_blocked(&pool, waiter_pid, holder_pid).await;
+        let mut probe = begin(&pool).await;
+        sqlx::query("SELECT id FROM inventory_warehouses WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(high)
+            .execute(&mut *probe)
+            .await
+            .expect("the higher warehouse must still be free");
         probe.rollback().await.expect("rollback");
         holder.commit().await.expect("commit");
         task.await.expect("join").expect("reserve");
