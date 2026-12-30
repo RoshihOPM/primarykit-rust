@@ -27,6 +27,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | auth_http | postgres | auth | Identity API with encrypted transactional outbox |
 | auth_smtp | postgres | auth_http | TLS-only SMTP delivery callback |
 | rate_limit | postgres | none | Shared fixed-window limiter with hashed keys, fail closed |
+| orders | postgres | auth | Owner-scoped order snapshots, server-computed integer totals, guarded transitions |
 | owned_records | postgres | permissions | Tenant and owner-aware SQL access |
 | organizations | postgres | auth | Tenants, role memberships, tenant access check, last-owner protection |
 | webhooks | postgres | none | Signed inbound webhook receipts and durable outbound delivery |
@@ -443,6 +444,73 @@ table access.
 
 This is **not an HTTP middleware**: it adds no routes, does not read an
 `Idempotency-Key` header and does not record status codes.
+
+## Orders (snapshots and status transitions)
+
+```console
+primarykit add orders --project my_app   # postgres template; installs auth
+```
+
+An order belongs to one tenant (`tenant_id`, same format as
+`organizations.tenant_id`) and one owner. Its lines (SKU, title, quantity,
+unit price) are immutable snapshots.
+
+- Pure: `price(&NewOrder)` validates, normalises and totals without I/O.
+- Commands (your transaction): `place`, `cancel`, `transition`.
+- Reads: `get_for_owner`, `list_for_owner`, `get_in_tenant`, `list_in_tenant`.
+  Lists are newest first; pass `i64::MAX`, then the last id; `limit` 1..=100.
+
+Limits: 1..=100 lines, no duplicate SKU, quantity 1..=1,000,000, unit price
+0..=1,000,000,000,000 minor units, order total at most
+9,000,000,000,000,000 minor units (`TotalTooLarge`, never clamped).
+
+| From | To | Through |
+| --- | --- | --- |
+| `placed` | `paid` | `transition` |
+| `paid` | `fulfilled` | `transition` |
+| `placed` | `cancelled` | `cancel` or `transition` |
+
+Every other move is `InvalidTransition`; `placed` is not a target. A paid order
+cannot be cancelled (refunds are out of scope).
+
+The module checks no membership or roles. `cancel` and the `_for_owner` reads
+are owner-scoped. `transition`, `get_in_tenant` and `list_in_tenant` are
+tenant-scoped only: authorise the caller before using them.
+
+Prices are snapshots your server supplies; the module never reads a catalog and
+computes only line and order totals. `NewOrder` is deliberately not
+`Deserialize`: never accept unit prices from a client.
+
+There is no built-in idempotency key. Wrap retried requests with the
+`idempotency` module. The modules do not depend on each other; join catalog,
+orders and inventory in one transaction by tenant id and SKU:
+
+```rust
+let mut tx = pool.begin().await?;
+// authorise: e.g. organizations::access_in_tx(&mut tx, actor, tenant); optional idempotency::begin
+let quotes = catalog::quote(&mut tx, tenant, &skus).await?;            // no locks; check one currency
+let order = orders::place(&mut tx, tenant, actor, &new_order).await?;   // unit prices copied from quotes
+inventory::reserve(&mut tx, tenant, actor, &format!("order:{}", order.order.id), &stock_lines).await?;
+tx.commit().await?;                                                     // any Err: roll back everything
+```
+
+Cancel: `orders::cancel`, then `inventory::release_reservation` for
+`order:<id>`. Fulfil: `orders::transition(.., Status::Fulfilled)`, then
+`inventory::commit_reservation`. Keep one lock order: organization row,
+idempotency receipt, order row, then inventory (reservation header, warehouses
+ascending, balances ascending). Use READ COMMITTED, commit on `Ok` and roll
+back on any `Err`.
+
+A trigger rejects UPDATE, DELETE and TRUNCATE of `order_lines`. Database owners
+can disable it, and direct SQL can still edit order headers or append lines. An
+account deactivated while a command is running does not stop that command.
+
+Not included: a pricing engine (catalog lookup, discounts, taxes, shipping,
+currency conversion), stock reservation, payments, refunds, cancelling paid
+orders, returns, partial fulfilment, editing or deleting orders, custom
+statuses, database-enforced transitions, role checks, audit events, status
+history, returned timestamps, status filters, total counts, tenant-less orders,
+HTTP routes and price deserialisation.
 
 ## API keys (tenant-scoped)
 
