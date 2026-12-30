@@ -654,6 +654,17 @@ mod tests {
             .expect("status")
     }
 
+    /// `updated_at` in microseconds since the epoch.
+    async fn updated_at(pool: &PgPool, id: i64) -> i64 {
+        sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM updated_at) * 1000000)::BIGINT FROM orders WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("updated_at")
+    }
+
     async fn set_status(pool: &PgPool, id: i64, status: Status) {
         sqlx::query("UPDATE orders SET status = $2 WHERE id = $1")
             .bind(id)
@@ -962,6 +973,7 @@ mod tests {
         for stored in STATUSES {
             for to in STATUSES {
                 set_status(&pool, id, stored).await;
+                let before = updated_at(&pool, id).await;
                 let result = advance(&pool, &t, id, to).await;
                 let allowed = matches!(
                     (stored, to),
@@ -972,6 +984,7 @@ mod tests {
                 if allowed {
                     assert_eq!(result.expect("allowed").status, to);
                     assert_eq!(stored_status(&pool, id).await, to.as_str());
+                    assert!(updated_at(&pool, id).await > before, "{stored:?} -> {to:?}");
                     continue;
                 }
                 match result {
@@ -983,6 +996,7 @@ mod tests {
                     other => panic!("{stored:?} -> {to:?}: {other:?}"),
                 }
                 assert_eq!(stored_status(&pool, id).await, stored.as_str());
+                assert_eq!(updated_at(&pool, id).await, before, "{stored:?} -> {to:?}");
             }
         }
     }
@@ -994,6 +1008,7 @@ mod tests {
         let id = placed(&pool, &t, owner).await;
         for stored in [Status::Paid, Status::Fulfilled, Status::Cancelled] {
             set_status(&pool, id, stored).await;
+            let before = updated_at(&pool, id).await;
             let result = do_cancel(&pool, &t, owner, id).await;
             assert!(
                 matches!(
@@ -1004,12 +1019,15 @@ mod tests {
                 "{result:?}"
             );
             assert_eq!(stored_status(&pool, id).await, stored.as_str());
+            assert_eq!(updated_at(&pool, id).await, before, "{stored:?}");
         }
         set_status(&pool, id, Status::Placed).await;
+        let before = updated_at(&pool, id).await;
         let cancelled = do_cancel(&pool, &t, owner, id).await.expect("cancel");
         assert_eq!(cancelled.status, Status::Cancelled);
         assert_eq!(cancelled.total_minor, 300);
         assert_eq!(stored_status(&pool, id).await, "cancelled");
+        assert!(updated_at(&pool, id).await > before);
     }
 
     #[tokio::test]
