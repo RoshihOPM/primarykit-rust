@@ -26,6 +26,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | auth_http | postgres | auth | Identity API with encrypted transactional outbox |
 | auth_smtp | postgres | auth_http | TLS-only SMTP delivery callback |
 | owned_records | postgres | permissions | Tenant and owner-aware SQL access |
+| organizations | postgres | auth | Tenants, role memberships, tenant access check, last-owner protection |
 | webhooks | postgres | none | Signed inbound webhook receipts and durable outbound delivery |
 | tasks | basic / postgres | none | Durable RabbitMQ worker with retries, DLQ and shutdown |
 
@@ -390,3 +391,54 @@ A generated project does not automatically run a consumer or configure a
 RabbitMQ account. Deployment must provide broker credentials, TLS validation,
 queue monitoring and worker lifecycle management. Integration tests run
 against `AMQP_URL` when set; CI provisions an ephemeral RabbitMQ instance.
+
+## Organizations (tenants)
+
+    primarykit add organizations --project ./db_api
+
+Installs `auth` if needed. Provides `create`, `add_member`, `change_role`,
+`remove_member`, `list_members`, `access` and `access_in_tx` with four fixed
+roles: `owner`, `admin`, `manager`, `member`. No HTTP route is generated.
+
+An organization's `tenant_id` matches `^[a-z0-9][a-z0-9-]{0,79}$` and is the
+same string used by `rbac_roles.tenant_id` and `api_keys.tenant_id`. It is
+immutable and never reused (no delete API). The module creates no rbac roles;
+fine-grained permissions stay in `permissions` under the same identifier.
+
+Invariants and concurrency:
+
+- Deny by default: no membership, an inactive user or an inactive organization
+  means no access. `access` returns `None` for all of them and for an unknown
+  tenant, so answer 404 and leak no existence information.
+- Derive `tenant_id` from trusted route or resource data and still filter
+  business SQL by tenant. `TenantAccess` proves membership, not object
+  ownership.
+- Admins manage only manager/member targets and assign only those roles; only
+  owners touch owner/admin; managers and members manage nobody. Any member may
+  leave. Any member may list members.
+- Membership commands lock the organization row `FOR UPDATE`, so they are
+  serialised per organization and two owners cannot concurrently leave it with
+  no active owner: one succeeds, the other gets `LastOwner`.
+- `access_in_tx` locks the organization row `FOR SHARE` and then reads the
+  role, so role changes wait until your transaction ends. Use it to authorise
+  and write business data in one transaction. Do not call it before a
+  membership command in the same transaction (commands authorise themselves;
+  the lock upgrade can deadlock).
+- Designed for READ COMMITTED. A stale REPEATABLE READ or SERIALIZABLE
+  transaction fails with SQLSTATE 40001 instead of using old roles; retry it.
+- Commands run in your transaction, so audit records or idempotency receipts
+  commit atomically. Commit on `Ok`, roll back on any `Err`.
+- `create` makes the actor the sole owner. A tenant id is a permanent global
+  claim that rbac roles or API keys may already reference, so decide in your
+  application who may create tenants.
+
+Known limits: `add_member` adds a user without their consent; deactivating the
+sole owner's account in `auth_users`, or direct SQL, bypasses last-owner
+protection; `organizations.is_active` is enforced on every check but can only
+be toggled by operator SQL.
+
+Not included: branches and branch access, invitations, soft-deactivated
+memberships (removal deletes the row), rename/delete/deactivate APIs, HTTP
+routes and extractors, automatic audit events, queryset-style scoping helpers,
+rbac role synchronisation, listing a user's organizations, statistics, UUID
+identifiers, a database trigger for the last-owner rule and custom roles.
