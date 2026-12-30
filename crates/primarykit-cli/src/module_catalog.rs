@@ -185,6 +185,17 @@ static ORGANIZATIONS_FILES: &[ModuleFile] = &[
     },
 ];
 
+static CATALOG_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/catalog.rs",
+        source: include_str!("../../../modules/catalog/catalog.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000005_create_catalog.sql",
+        source: include_str!("../../../modules/catalog/20261230000005_create_catalog.sql"),
+    },
+];
+
 static AUTH_SMTP_FILES: &[ModuleFile] = &[ModuleFile {
     path: "src/modules/auth_smtp.rs",
     source: include_str!("../../../modules/auth_smtp/auth_smtp.rs"),
@@ -399,6 +410,14 @@ pub static MODULES: &[ModuleInfo] = &[
         requires_postgres: true,
         cargo_dependencies: &["thiserror = \"2\""],
         files: ORGANIZATIONS_FILES,
+    },
+    ModuleInfo {
+        name: "catalog",
+        description: "Tenant categories and SKU products with integer minor-unit prices",
+        dependencies: &[],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: CATALOG_FILES,
     },
 ];
 
@@ -1099,6 +1118,27 @@ mod tests {
         let project = TempProject::new("basic");
         assert!(install_module(&project.0, "organizations").is_err());
         assert!(!project.0.join("src/modules/organizations.rs").exists());
+    }
+
+    #[test]
+    fn catalog_installs_on_postgres_with_migration() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "catalog").expect("install");
+        assert_eq!(added, ["catalog"]);
+        assert!(project.0.join("src/modules/catalog.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000005_create_catalog.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("thiserror = \"2\""));
+    }
+
+    #[test]
+    fn catalog_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "catalog").is_err());
+        assert!(!project.0.join("src/modules/catalog.rs").exists());
     }
 
     #[test]
