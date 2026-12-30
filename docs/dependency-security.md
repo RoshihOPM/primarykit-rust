@@ -28,35 +28,28 @@ resolved dependency graphs:
 1. The checked-in generator workspace `Cargo.lock`.
 2. A freshly generated basic Axum project with pagination and RabbitMQ tasks.
 3. A freshly generated PostgreSQL project with audit, auth, API keys, HTTP
-   identity, SMTP, tenant records, webhooks and tasks.
+   identity, SMTP, tenant records, webhooks, tasks and every other PostgreSQL
+   module.
 
 Each generated application receives its own temporary `Cargo.lock` via
 `cargo generate-lockfile` before `cargo audit --file`. The temporary
 lockfiles are **not release lockfiles** for already deployed applications.
-An advisory or an inability to complete an audit fails the workflow, except
-for the single documented, **runtime-graph-guarded** finding described below.
+An advisory or an inability to complete an audit fails the workflow.
 Never mark a failing scan green with `continue-on-error`. Investigate and
 upgrade affected dependencies, including version ranges in copied manifests
 and module catalog entries. No undocumented global ignore list is permitted.
 
-### Tracked SQLx lockfile exception — issue #44
+### No advisory exceptions
 
-**RUSTSEC-2023-0071** (RSA Marvin timing sidechannel, no patched release as
-of 2026-11-06) appears in the PostgreSQL generated project's lockfile through
-SQLx's optional `sqlx-mysql` package. The generated service explicitly enables
-only PostgreSQL; its selected feature graph has **no active `rsa`** package.
-Because `cargo audit` scans all resolved lockfile entries, including optional
-packages, the single advisory is suppressed **only for that PostgreSQL
-lockfile**, and only after `cargo tree --target all` proves no RSA is active
-and `sqlx-mysql` is present. The generator and basic app have **no exception**;
-any other advisory or tool failure blocks the workflow.
+There are currently **no** exceptions. The former RUSTSEC-2023-0071 exception
+([issue #44](https://github.com/RoshihOPM/primarykit-rust/issues/44)) was removed
+with the move to SQLx 0.9: a PostgreSQL-only project no longer resolves `rsa`,
+and `libsqlite3-sys` resolves to a version without RUSTSEC-2026-0459.
 
-Owner: PrimaryKit maintainers. **Reassess by 2027-01-31**, or immediately if
-SQLx/RSA changes. The exception must be removed if RSA becomes active or the
-unused dependency is removed from the lockfile. Enabling MySQL or RSA in a
-generated deployment invalidates this decision. Track remediation and the
-proposed removal in [issue #44](https://github.com/RoshihOPM/primarykit-rust/issues/44).
-This scoped exception does not constitute a fix for the RSA vulnerability.
+Projects generated earlier keep SQLx 0.8 until their owners upgrade. Change the
+version in `Cargo.toml`, refresh `Cargo.lock` and run the project's tests. SQLx
+0.9 accepts only static SQL strings unless dynamic SQL is explicitly marked as
+audited.
 
 RustSec checks known Rust crate advisories, **not** container OS packages,
 secrets, infrastructure, or exploitability of application logic. Continue

@@ -186,7 +186,7 @@ pub async fn purge_older_than(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::postgres::PgPoolOptions;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -576,38 +576,27 @@ mod tests {
     }
 
     /// Statistics that predate most rows make the planner favour a nested loop.
-    /// A private schema keeps the purge away from the other tests' receipts.
+    /// A temporary table shadows the shared one on this single connection, so the
+    /// purge cannot reach other tests' receipts. Autovacuum never analyzes it.
     #[tokio::test]
     async fn purge_honours_batch_with_stale_statistics() {
         let Some(shared) = pool().await else { return };
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let schema = format!("purge_{}_{nanos}", std::process::id());
-        for statement in [
-            format!("CREATE SCHEMA {schema}"),
-            format!(
-                "CREATE TABLE {schema}.idempotency_receipts \
-                 (LIKE public.idempotency_receipts INCLUDING ALL)"
-            ),
-            // Autovacuum must not refresh the statistics during the test.
-            format!("ALTER TABLE {schema}.idempotency_receipts SET (autovacuum_enabled = false)"),
-        ] {
-            sqlx::query(&statement)
-                .execute(&shared)
-                .await
-                .expect("isolated table");
-        }
-        let options: PgConnectOptions = std::env::var("DATABASE_URL")
-            .expect("database url")
-            .parse()
-            .expect("options");
+        shared.close().await;
+        let url = std::env::var("DATABASE_URL").expect("database url");
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect_with(options.options([("search_path", schema.as_str())]))
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect(&url)
             .await
             .expect("connect");
+        sqlx::query(
+            "CREATE TEMPORARY TABLE idempotency_receipts \
+             (LIKE idempotency_receipts INCLUDING ALL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("private table");
 
         add_expired(&pool, 1, 1).await;
         sqlx::query("ANALYZE idempotency_receipts")
@@ -621,11 +610,5 @@ mod tests {
             assert_eq!(deleted, batch as u64);
             assert_eq!(rows(&pool, "stale").await, remaining);
         }
-
-        pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-            .execute(&shared)
-            .await
-            .expect("drop schema");
     }
 }
