@@ -358,9 +358,10 @@ SERIALIZABLE the waiting caller receives a serialization error (SQLSTATE
 40001) and must retry the whole transaction.
 
 **Retention and purge** are application-owned. Schedule
-`purge_older_than(&pool, retention_seconds, batch)` (at least one hour, batch
-1 to 10000). A purged key runs again, so keep receipts longer than any client
-retries. Responses are stored unencrypted: do not store secrets, and restrict
+`purge_older_than(&pool, retention_seconds, batch)` (retention from one hour to
+ten years, batch 1 to 10000; other values are `InvalidInput`). One call deletes
+at most `batch` receipts. A purged key runs again, so keep receipts longer than
+any client retries. Responses are stored unencrypted: do not store secrets, and restrict
 table access.
 
 This is **not an HTTP middleware**: it adds no routes, does not read an

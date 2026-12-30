@@ -28,6 +28,8 @@ use thiserror::Error;
 /// Limit for both the request and the stored response.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MIN_RETENTION_SECONDS: i64 = 3600;
+/// Ten years of 365 days.
+pub const MAX_RETENTION_SECONDS: i64 = 10 * 365 * 24 * 60 * 60;
 
 const MAX_SCOPE_BYTES: usize = 160;
 const MAX_KEY_BYTES: usize = 128;
@@ -151,19 +153,28 @@ impl Reservation {
 
 /// Delete at most `batch` receipts older than the retention period. A key that
 /// has been purged runs again, so retain receipts longer than clients retry.
+/// The retention must be within [`MIN_RETENTION_SECONDS`] and
+/// [`MAX_RETENTION_SECONDS`], and `batch` within 1..=10000.
 pub async fn purge_older_than(
     pool: &PgPool,
     retention_seconds: i64,
     batch: i64,
 ) -> Result<u64, IdempotencyError> {
-    if retention_seconds < MIN_RETENTION_SECONDS || !(1..=MAX_PURGE_BATCH).contains(&batch) {
+    if !(MIN_RETENTION_SECONDS..=MAX_RETENTION_SECONDS).contains(&retention_seconds)
+        || !(1..=MAX_PURGE_BATCH).contains(&batch)
+    {
         return Err(IdempotencyError::InvalidInput);
     }
+    // MATERIALIZED runs the locking subquery once. As an `IN` subquery the
+    // planner may re-run it for every outer row and delete more than `batch`.
     let deleted = sqlx::query(
-        "DELETE FROM idempotency_receipts WHERE (scope, idempotency_key) IN (\
+        "WITH expired AS MATERIALIZED (\
          SELECT scope, idempotency_key FROM idempotency_receipts \
          WHERE created_at < clock_timestamp() - ($1::BIGINT * INTERVAL '1 second') \
-         ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+         ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED) \
+         DELETE FROM idempotency_receipts AS receipt USING expired \
+         WHERE receipt.scope = expired.scope \
+         AND receipt.idempotency_key = expired.idempotency_key",
     )
     .bind(retention_seconds)
     .bind(batch)
@@ -175,7 +186,7 @@ pub async fn purge_older_than(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::postgres::PgPoolOptions;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -508,12 +519,25 @@ mod tests {
     #[tokio::test]
     async fn purge_validates_and_deletes_only_old_rows() {
         let Some(pool) = pool().await else { return };
-        for (retention, batch) in [(3599, 100), (86_400, 0), (86_400, 10_001)] {
+        for (retention, batch) in [
+            (MIN_RETENTION_SECONDS - 1, 100),
+            (MAX_RETENTION_SECONDS + 1, 100),
+            (i64::MAX, 100),
+            (86_400, 0),
+            (86_400, 10_001),
+        ] {
             assert!(matches!(
                 purge_older_than(&pool, retention, batch).await,
                 Err(IdempotencyError::InvalidInput)
             ));
         }
+        // Both limits are accepted by PostgreSQL; nothing is ten years old.
+        assert_eq!(
+            purge_older_than(&pool, MAX_RETENTION_SECONDS, 10_000)
+                .await
+                .expect("longest retention"),
+            0
+        );
         let scope = unique("purge");
         commit_receipt(&pool, &scope, "old", RESPONSE).await;
         commit_receipt(&pool, &scope, "new", RESPONSE).await;
@@ -535,5 +559,73 @@ mod tests {
                 .await
                 .expect("remaining");
         assert_eq!(remaining, ["new"]);
+    }
+
+    /// Add receipts that are two days old, numbered `first..=last`.
+    async fn add_expired(pool: &PgPool, first: i32, last: i32) {
+        sqlx::query(
+            "INSERT INTO idempotency_receipts (scope, idempotency_key, request_hash, created_at) \
+             SELECT 'stale', n::text, repeat('0', 64), clock_timestamp() - INTERVAL '2 days' \
+             FROM generate_series($1::int, $2::int) AS n",
+        )
+        .bind(first)
+        .bind(last)
+        .execute(pool)
+        .await
+        .expect("add expired receipts");
+    }
+
+    /// Statistics that predate most rows make the planner favour a nested loop.
+    /// A private schema keeps the purge away from the other tests' receipts.
+    #[tokio::test]
+    async fn purge_honours_batch_with_stale_statistics() {
+        let Some(shared) = pool().await else { return };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let schema = format!("purge_{}_{nanos}", std::process::id());
+        for statement in [
+            format!("CREATE SCHEMA {schema}"),
+            format!(
+                "CREATE TABLE {schema}.idempotency_receipts \
+                 (LIKE public.idempotency_receipts INCLUDING ALL)"
+            ),
+            // Autovacuum must not refresh the statistics during the test.
+            format!("ALTER TABLE {schema}.idempotency_receipts SET (autovacuum_enabled = false)"),
+        ] {
+            sqlx::query(&statement)
+                .execute(&shared)
+                .await
+                .expect("isolated table");
+        }
+        let options: PgConnectOptions = std::env::var("DATABASE_URL")
+            .expect("database url")
+            .parse()
+            .expect("options");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await
+            .expect("connect");
+
+        add_expired(&pool, 1, 1).await;
+        sqlx::query("ANALYZE idempotency_receipts")
+            .execute(&pool)
+            .await
+            .expect("analyze");
+        add_expired(&pool, 2, 21).await;
+
+        for (batch, remaining) in [(1, 20), (5, 15)] {
+            let deleted = purge_older_than(&pool, 86_400, batch).await.expect("purge");
+            assert_eq!(deleted, batch as u64);
+            assert_eq!(rows(&pool, "stale").await, remaining);
+        }
+
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&shared)
+            .await
+            .expect("drop schema");
     }
 }
