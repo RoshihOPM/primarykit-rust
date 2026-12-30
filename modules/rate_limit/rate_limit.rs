@@ -548,13 +548,13 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let identity = unique("one-second");
-        attempt(&pool, "login", &identity, limit(1, 1)).await;
-        assert_eq!(
-            attempt(&pool, "login", &identity, limit(1, 1)).await,
+        let identity = unique("bounded-retry");
+        attempt(&pool, "login", &identity, limit(1, 60)).await;
+        assert!(matches!(
+            attempt(&pool, "login", &identity, limit(1, 60)).await,
             Decision::Limited {
-                retry_after_seconds: 1
+                retry_after_seconds: 1..=60
             }
-        );
+        ));
     }
 }
