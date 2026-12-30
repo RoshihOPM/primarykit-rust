@@ -27,6 +27,7 @@ api_errors. audit is only valid with the PostgreSQL template.
 | auth_smtp | postgres | auth_http | TLS-only SMTP delivery callback |
 | owned_records | postgres | permissions | Tenant and owner-aware SQL access |
 | webhooks | postgres | none | Signed inbound webhook receipts and durable outbound delivery |
+| idempotency | postgres | none | Command replay receipts committed with the caller's transaction |
 | tasks | basic / postgres | none | Durable RabbitMQ worker with retries, DLQ and shutdown |
 
 In a generated application's Rust code, import items through the library
@@ -319,6 +320,51 @@ unnecessary secrets or personal information in messages.
 A full HTTP transport, production secret provisioning, broker setup and
 per-provider authentication policies are intentionally application-owned.
 The module never exposes HTTP routes automatically.
+
+## Command idempotency
+
+Install in a generated PostgreSQL application and apply its migration:
+
+    primarykit add idempotency --project ./db_api
+
+Usage sequence, all in one SQLx transaction:
+
+1. Call `idempotency::begin(&mut tx, scope, key, request_bytes)`.
+2. On `Outcome::Fresh(reservation)`, perform the domain writes, then call
+   `reservation.complete(&mut tx, response_bytes)` and commit. If any step
+   fails, roll back.
+3. On `Outcome::Replayed(bytes)`, return the bytes and perform **no** domain
+   writes.
+
+`Conflict` means the key was reused with a different request. `Incomplete`
+means a receipt exists without a response: an earlier transaction committed
+without completing, `begin` was called twice in one transaction, or the
+receipt was purged while being read. Complete a reservation only on the
+transaction that began it.
+
+**Scope derivation:** trusted server code must build `scope` from the
+authenticated actor, tenant and action (for example
+`tenant-a:user-7:orders.create`), never from a client header alone. `key` is
+the client-supplied idempotency key. Scopes are limited to 160 bytes and keys
+to 128 bytes of ASCII; requests and responses to 64 KiB each. The module
+hashes the request bytes as given, so choose a canonical encoding.
+
+**Only database effects** inside the transaction are protected. External side
+effects need an outbox. A concurrent duplicate blocks until the first
+transaction ends, holding a connection, so keep the transaction short.
+
+Use **READ COMMITTED** (the PostgreSQL default). Under REPEATABLE READ or
+SERIALIZABLE the waiting caller receives a serialization error (SQLSTATE
+40001) and must retry the whole transaction.
+
+**Retention and purge** are application-owned. Schedule
+`purge_older_than(&pool, retention_seconds, batch)` (at least one hour, batch
+1 to 10000). A purged key runs again, so keep receipts longer than any client
+retries. Responses are stored unencrypted: do not store secrets, and restrict
+table access.
+
+This is **not an HTTP middleware**: it adds no routes, does not read an
+`Idempotency-Key` header and does not record status codes.
 
 ## API keys (tenant-scoped)
 
