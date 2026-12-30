@@ -185,6 +185,19 @@ static WEBHOOK_FILES: &[ModuleFile] = &[
     },
 ];
 
+static IDEMPOTENCY_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/idempotency.rs",
+        source: include_str!("../../../modules/idempotency/idempotency.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000001_create_idempotency_receipts.sql",
+        source: include_str!(
+            "../../../modules/idempotency/20261230000001_create_idempotency_receipts.sql"
+        ),
+    },
+];
+
 static TASK_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "src/modules/tasks.rs",
@@ -290,6 +303,14 @@ pub static MODULES: &[ModuleInfo] = &[
             "thiserror = \"2\"",
         ],
         files: WEBHOOK_FILES,
+    },
+    ModuleInfo {
+        name: "idempotency",
+        description: "Transactional PostgreSQL command replay receipts",
+        dependencies: &[],
+        requires_postgres: true,
+        cargo_dependencies: &["sha2 = \"0.10\"", "thiserror = \"2\""],
+        files: IDEMPOTENCY_FILES,
     },
     ModuleInfo {
         name: "tasks",
@@ -915,6 +936,28 @@ mod tests {
         let project = TempProject::new("basic");
         assert!(install_module(&project.0, "webhooks").is_err());
         assert!(!project.0.join("src/modules/webhooks.rs").exists());
+    }
+
+    #[test]
+    fn idempotency_installs_on_postgres_with_migration() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "idempotency").expect("install");
+        assert_eq!(added, ["idempotency"]);
+        assert!(project.0.join("src/modules/idempotency.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000001_create_idempotency_receipts.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("sha2 = \"0.10\""));
+        assert!(manifest.contains("thiserror = \"2\""));
+    }
+
+    #[test]
+    fn idempotency_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "idempotency").is_err());
+        assert!(!project.0.join("src/modules/idempotency.rs").exists());
     }
 
     #[test]
