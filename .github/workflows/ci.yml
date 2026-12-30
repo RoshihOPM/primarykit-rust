@@ -142,13 +142,20 @@ jobs:
           test -f "$RUNNER_TEMP/db_api/migrations/20261103000002_create_auth.sql"
           test -f "$RUNNER_TEMP/db_api/migrations/20261103000003_create_rbac.sql"
           test -f "$RUNNER_TEMP/db_api/migrations/20261103000001_create_audit_events.sql"
-          for module in feature_flags idempotency rate_limit organizations; do
+          for module in feature_flags idempotency rate_limit organizations storage catalog inventory orders; do
             cargo run -p primarykit -- add "$module" --project "$RUNNER_TEMP/db_api"
             test -f "$RUNNER_TEMP/db_api/src/modules/$module.rs"
           done
           test -f "$RUNNER_TEMP/db_api/migrations/20261230000001_create_idempotency_receipts.sql"
           test -f "$RUNNER_TEMP/db_api/migrations/20261230000002_create_rate_limit_buckets.sql"
           test -f "$RUNNER_TEMP/db_api/migrations/20261230000003_create_organizations.sql"
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000004_create_storage_files.sql"
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000005_create_catalog.sql"
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000006_create_inventory.sql"
+          test -f "$RUNNER_TEMP/db_api/migrations/20261230000007_create_orders.sql"
+          # Cross-module contract check, not part of generated projects.
+          mkdir -p "$RUNNER_TEMP/db_api/tests"
+          cp tests/generated/checkout.rs "$RUNNER_TEMP/db_api/tests/checkout.rs"
           cd "$RUNNER_TEMP/db_api"
           cargo fmt --all -- --check
           cargo clippy --all-targets -- -D warnings
