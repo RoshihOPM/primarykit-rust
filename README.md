@@ -12,6 +12,13 @@ has no runtime dependency on the generator.
 For a PostgreSQL-enabled service instead:
 
     cargo run -p primarykit -- new inventory_api --template postgres
+    cd inventory_api
+    cp .env.example .env
+    cargo generate-lockfile
+    docker compose up --build
+
+This starts PostgreSQL 17 and the API. The project also includes a standalone
+compose.prod.yaml that requires explicit credentials.
 
 The command creates inventory_api in the current directory. Use
 --output <directory> to select a parent directory. Existing directories
@@ -30,6 +37,14 @@ PrimaryKit keeps the generated service independent from the generator.
     cargo run -p primarykit -- add auth_http --project ./inventory_api
     cargo run -p primarykit -- add tasks --project ./inventory_api
     cargo run -p primarykit -- add webhooks --project ./inventory_api
+    cargo run -p primarykit -- add feature_flags --project ./inventory_api
+    cargo run -p primarykit -- add idempotency --project ./inventory_api
+    cargo run -p primarykit -- add rate_limit --project ./inventory_api
+    cargo run -p primarykit -- add organizations --project ./inventory_api
+    cargo run -p primarykit -- add storage --project ./inventory_api
+    cargo run -p primarykit -- add catalog --project ./inventory_api
+    cargo run -p primarykit -- add inventory --project ./inventory_api
+    cargo run -p primarykit -- add orders --project ./inventory_api
 
 The second command installs both pagination and its api_errors dependency.
 The audit module requires a project created with --template postgres.
@@ -64,8 +79,9 @@ tracing, graceful shutdown, and a non-root Docker runtime.
 
 Early bootstrap. The optional postgres template includes PostgreSQL, SQLx
 migrations, and database readiness. The module catalog includes validation, pagination, audit, authentication
-with optional HTTP flows, tenant RBAC, tenant API keys, SMTP integration, RabbitMQ tasks and a durable webhook
-inbox/outbox. Components are opt-in and intended for independent Axum services.
+with optional HTTP flows, tenant RBAC, tenant API keys, SMTP integration, RabbitMQ tasks, a durable webhook
+inbox/outbox, feature flags, idempotency receipts, rate limiting, organizations,
+private file storage, catalog, inventory and orders. Components are opt-in and intended for independent Axum services.
 Production security still requires deployment-specific network limits,
 secret management, provider verification and operational review.
 

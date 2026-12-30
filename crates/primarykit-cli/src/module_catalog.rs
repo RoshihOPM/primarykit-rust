@@ -9,6 +9,8 @@ const MODULE_START: &str = "// primarykit:modules:start\n";
 const MODULE_END: &str = "// primarykit:modules:end\n";
 const DEPENDENCIES_START: &str = "# primarykit:dependencies:start\n";
 const DEPENDENCIES_END: &str = "# primarykit:dependencies:end\n";
+/// Unoptimized Argon2id takes seconds per hash in `cargo test` and local logins.
+const HASHING_CRATES: &[&str] = &["argon2", "blake2"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +55,10 @@ static API_ERRORS_FILES: &[ModuleFile] = &[ModuleFile {
 static PAGINATION_FILES: &[ModuleFile] = &[ModuleFile {
     path: "src/modules/pagination.rs",
     source: include_str!("../../../modules/pagination/pagination.rs"),
+}];
+static FEATURE_FLAGS_FILES: &[ModuleFile] = &[ModuleFile {
+    path: "src/modules/feature_flags.rs",
+    source: include_str!("../../../modules/feature_flags/feature_flags.rs"),
 }];
 static AUDIT_FILES: &[ModuleFile] = &[
     ModuleFile {
@@ -155,10 +161,69 @@ static OWNED_RECORDS_FILES: &[ModuleFile] = &[
     },
 ];
 
+static STORAGE_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/storage.rs",
+        source: include_str!("../../../modules/storage/storage.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000004_create_storage_files.sql",
+        source: include_str!("../../../modules/storage/20261230000004_create_storage_files.sql"),
+    },
+];
+
+static ORGANIZATIONS_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/organizations.rs",
+        source: include_str!("../../../modules/organizations/organizations.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000003_create_organizations.sql",
+        source: include_str!(
+            "../../../modules/organizations/20261230000003_create_organizations.sql"
+        ),
+    },
+];
+
+static CATALOG_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/catalog.rs",
+        source: include_str!("../../../modules/catalog/catalog.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000005_create_catalog.sql",
+        source: include_str!("../../../modules/catalog/20261230000005_create_catalog.sql"),
+    },
+];
+
 static AUTH_SMTP_FILES: &[ModuleFile] = &[ModuleFile {
     path: "src/modules/auth_smtp.rs",
     source: include_str!("../../../modules/auth_smtp/auth_smtp.rs"),
 }];
+
+static RATE_LIMIT_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/rate_limit.rs",
+        source: include_str!("../../../modules/rate_limit/rate_limit.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000002_create_rate_limit_buckets.sql",
+        source: include_str!(
+            "../../../modules/rate_limit/20261230000002_create_rate_limit_buckets.sql"
+        ),
+    },
+];
+
+static INVENTORY_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/inventory.rs",
+        source: include_str!("../../../modules/inventory/inventory.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000006_create_inventory.sql",
+        source: include_str!("../../../modules/inventory/20261230000006_create_inventory.sql"),
+    },
+];
 
 static WEBHOOK_FILES: &[ModuleFile] = &[
     ModuleFile {
@@ -176,6 +241,30 @@ static WEBHOOK_FILES: &[ModuleFile] = &[
     ModuleFile {
         path: "migrations/20261104000009_create_webhooks.sql",
         source: include_str!("../../../modules/webhooks/20261104000009_create_webhooks.sql"),
+    },
+];
+
+static IDEMPOTENCY_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/idempotency.rs",
+        source: include_str!("../../../modules/idempotency/idempotency.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000001_create_idempotency_receipts.sql",
+        source: include_str!(
+            "../../../modules/idempotency/20261230000001_create_idempotency_receipts.sql"
+        ),
+    },
+];
+
+static ORDERS_FILES: &[ModuleFile] = &[
+    ModuleFile {
+        path: "src/modules/orders.rs",
+        source: include_str!("../../../modules/orders/orders.rs"),
+    },
+    ModuleFile {
+        path: "migrations/20261230000007_create_orders.sql",
+        source: include_str!("../../../modules/orders/20261230000007_create_orders.sql"),
     },
 ];
 
@@ -206,6 +295,14 @@ pub static MODULES: &[ModuleInfo] = &[
         requires_postgres: false,
         cargo_dependencies: &[],
         files: PAGINATION_FILES,
+    },
+    ModuleInfo {
+        name: "feature_flags",
+        description: "Deployment-local typed feature flags, off by default",
+        dependencies: &[],
+        requires_postgres: false,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: FEATURE_FLAGS_FILES,
     },
     ModuleInfo {
         name: "audit",
@@ -265,6 +362,14 @@ pub static MODULES: &[ModuleInfo] = &[
         files: AUTH_SMTP_FILES,
     },
     ModuleInfo {
+        name: "rate_limit",
+        description: "PostgreSQL fixed-window rate limiter shared by all instances",
+        dependencies: &[],
+        requires_postgres: true,
+        cargo_dependencies: &["sha2 = \"0.10\"", "thiserror = \"2\""],
+        files: RATE_LIMIT_FILES,
+    },
+    ModuleInfo {
         name: "webhooks",
         description: "HMAC webhooks, transactional replay protection and durable signed delivery",
         dependencies: &[],
@@ -276,6 +381,22 @@ pub static MODULES: &[ModuleInfo] = &[
             "thiserror = \"2\"",
         ],
         files: WEBHOOK_FILES,
+    },
+    ModuleInfo {
+        name: "idempotency",
+        description: "Transactional PostgreSQL command replay receipts",
+        dependencies: &[],
+        requires_postgres: true,
+        cargo_dependencies: &["sha2 = \"0.10\"", "thiserror = \"2\""],
+        files: IDEMPOTENCY_FILES,
+    },
+    ModuleInfo {
+        name: "inventory",
+        description: "Warehouses, append-only stock ledger, non-negative balances and reservations",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: INVENTORY_FILES,
     },
     ModuleInfo {
         name: "tasks",
@@ -292,12 +413,50 @@ pub static MODULES: &[ModuleInfo] = &[
         files: TASK_FILES,
     },
     ModuleInfo {
+        name: "orders",
+        description:
+            "Owner-scoped order snapshots with server-computed totals and guarded status transitions",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: ORDERS_FILES,
+    },
+    ModuleInfo {
         name: "owned_records",
         description: "Sample atomic object-level authorization with tenant RBAC",
         dependencies: &["permissions"],
         requires_postgres: true,
         cargo_dependencies: &[],
         files: OWNED_RECORDS_FILES,
+    },
+    ModuleInfo {
+        name: "storage",
+        description: "Private local-disk files with PostgreSQL metadata, size and type limits",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &[
+            "hex = \"0.4\"",
+            "rand = \"0.8\"",
+            "sha2 = \"0.10\"",
+            "thiserror = \"2\"",
+        ],
+        files: STORAGE_FILES,
+    },
+    ModuleInfo {
+        name: "organizations",
+        description: "Tenant organizations, role memberships and last-owner protection",
+        dependencies: &["auth"],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: ORGANIZATIONS_FILES,
+    },
+    ModuleInfo {
+        name: "catalog",
+        description: "Tenant categories and SKU products with integer minor-unit prices",
+        dependencies: &[],
+        requires_postgres: true,
+        cargo_dependencies: &["thiserror = \"2\""],
+        files: CATALOG_FILES,
     },
 ];
 
@@ -323,6 +482,21 @@ fn managed_dependencies(modules: &[String]) -> String {
     }
     source.push_str(DEPENDENCIES_END);
     source
+}
+
+/// Optimize only the password-hashing crates in development builds. Release
+/// builds, hashing parameters and existing user-defined profiles are untouched.
+fn with_hashing_profiles(mut manifest: String) -> String {
+    for name in HASHING_CRATES {
+        let header = format!("[profile.dev.package.{name}]");
+        if !manifest.contains(&header) {
+            if !manifest.ends_with('\n') {
+                manifest.push('\n');
+            }
+            manifest.push_str(&format!("\n{header}\nopt-level = 3\n"));
+        }
+    }
+    manifest
 }
 
 pub fn origin_json(template: &str) -> io::Result<String> {
@@ -536,7 +710,13 @@ pub fn install_module(project: &Path, module_name: &str) -> io::Result<Vec<Strin
                 "missing or modified managed Cargo dependencies block; refusing to edit manifest",
             ));
         }
-        Some(original_manifest.replacen(&old_dependencies_block, &new_dependencies_block, 1))
+        let updated =
+            original_manifest.replacen(&old_dependencies_block, &new_dependencies_block, 1);
+        if installed.iter().any(|name| name == "auth") {
+            Some(with_hashing_profiles(updated))
+        } else {
+            Some(updated)
+        }
     };
     let new_registration =
         original_registration.replacen(&old_block, &managed_block(&origin.modules), 1);
@@ -663,6 +843,29 @@ mod tests {
     }
 
     #[test]
+    fn feature_flags_install_in_basic_template_without_database() {
+        let project = TempProject::new("basic");
+        assert_eq!(
+            install_module(&project.0, "feature_flags").expect("install"),
+            ["feature_flags"]
+        );
+        assert!(project.0.join("src/modules/feature_flags.rs").is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("thiserror = \"2\""));
+        assert!(!project.0.join("migrations").exists());
+    }
+
+    #[test]
+    fn feature_flags_install_in_postgres_template() {
+        let project = TempProject::new("postgres");
+        assert_eq!(
+            install_module(&project.0, "feature_flags").expect("install"),
+            ["feature_flags"]
+        );
+        assert!(project.0.join("src/modules/feature_flags.rs").is_file());
+    }
+
+    #[test]
     fn refuses_postgres_only_module_on_basic_template() {
         let project = TempProject::new("basic");
         let error = install_module(&project.0, "audit").expect_err("must reject");
@@ -711,6 +914,39 @@ mod tests {
         assert!(manifest.contains("argon2 = \"0.5\""));
         assert!(manifest.contains("thiserror = \"2\""));
         assert_eq!(manifest.matches("argon2 =").count(), 1);
+    }
+
+    #[test]
+    fn auth_adds_hashing_profiles_once_and_other_modules_do_not() {
+        let project = TempProject::new("postgres");
+        let manifest = project.0.join("Cargo.toml");
+        install_module(&project.0, "audit").expect("install audit");
+        assert!(!fs::read_to_string(&manifest)
+            .expect("manifest")
+            .contains("[profile."));
+
+        install_module(&project.0, "auth").expect("install auth");
+        install_module(&project.0, "auth_http").expect("install auth_http");
+        let updated = fs::read_to_string(&manifest).expect("manifest");
+        for name in HASHING_CRATES {
+            let header = format!("[profile.dev.package.{name}]\nopt-level = 3\n");
+            assert_eq!(updated.matches(&header).count(), 1);
+        }
+    }
+
+    #[test]
+    fn auth_preserves_user_defined_hashing_profile() {
+        let project = TempProject::new("postgres");
+        let manifest = project.0.join("Cargo.toml");
+        let custom = "\n[profile.dev.package.argon2]\nopt-level = 1\n";
+        let original = fs::read_to_string(&manifest).expect("manifest");
+        fs::write(&manifest, format!("{original}{custom}")).expect("custom profile");
+
+        install_module(&project.0, "auth").expect("install auth");
+        let updated = fs::read_to_string(&manifest).expect("manifest");
+        assert!(updated.contains(custom));
+        assert_eq!(updated.matches("[profile.dev.package.argon2]").count(), 1);
+        assert_eq!(updated.matches("[profile.dev.package.blake2]").count(), 1);
     }
 
     #[test]
@@ -770,6 +1006,28 @@ mod tests {
     }
 
     #[test]
+    fn storage_installs_with_auth() {
+        let project = TempProject::new("postgres");
+        let installed = install_module(&project.0, "storage").expect("install");
+        assert_eq!(installed, ["auth", "storage"]);
+        assert!(project.0.join("src/modules/storage.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000004_create_storage_files.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("hex = \"0.4\""));
+        assert!(manifest.contains("rand = \"0.8\""));
+    }
+
+    #[test]
+    fn storage_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "storage").is_err());
+        assert!(!project.0.join("src/modules/storage.rs").exists());
+    }
+
+    #[test]
     fn auth_smtp_installs_safely_with_auth_http_dependencies() {
         let project = TempProject::new("postgres");
         let installed = install_module(&project.0, "auth_smtp").expect("install smtp adapter");
@@ -787,6 +1045,47 @@ mod tests {
         let project = TempProject::new("basic");
         assert!(install_module(&project.0, "auth_smtp").is_err());
         assert!(!project.0.join("src/modules/auth_smtp.rs").exists());
+    }
+
+    #[test]
+    fn rate_limit_installs_on_postgres_with_migration() {
+        let project = TempProject::new("postgres");
+        let installed = install_module(&project.0, "rate_limit").expect("install");
+        assert_eq!(installed, ["rate_limit"]);
+        assert!(project.0.join("src/modules/rate_limit.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000002_create_rate_limit_buckets.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("sha2 = \"0.10\""));
+        assert!(manifest.contains("thiserror = \"2\""));
+    }
+
+    #[test]
+    fn rate_limit_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "rate_limit").is_err());
+        assert!(!project.0.join("src/modules/rate_limit.rs").exists());
+    }
+
+    #[test]
+    fn inventory_installs_with_auth() {
+        let project = TempProject::new("postgres");
+        let installed = install_module(&project.0, "inventory").expect("install");
+        assert_eq!(installed, ["auth", "inventory"]);
+        assert!(project.0.join("src/modules/inventory.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000006_create_inventory.sql")
+            .is_file());
+    }
+
+    #[test]
+    fn inventory_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "inventory").is_err());
+        assert!(!project.0.join("src/modules/inventory.rs").exists());
     }
 
     #[test]
@@ -827,6 +1126,47 @@ mod tests {
     }
 
     #[test]
+    fn idempotency_installs_on_postgres_with_migration() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "idempotency").expect("install");
+        assert_eq!(added, ["idempotency"]);
+        assert!(project.0.join("src/modules/idempotency.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000001_create_idempotency_receipts.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("sha2 = \"0.10\""));
+        assert!(manifest.contains("thiserror = \"2\""));
+    }
+
+    #[test]
+    fn idempotency_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "idempotency").is_err());
+        assert!(!project.0.join("src/modules/idempotency.rs").exists());
+    }
+
+    #[test]
+    fn orders_install_with_auth() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "orders").expect("install");
+        assert_eq!(added, ["auth", "orders"]);
+        assert!(project.0.join("src/modules/orders.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000007_create_orders.sql")
+            .is_file());
+    }
+
+    #[test]
+    fn orders_reject_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "orders").is_err());
+        assert!(!project.0.join("src/modules/orders.rs").exists());
+    }
+
+    #[test]
     fn api_keys_install_auth_and_permissions() {
         let project = TempProject::new("postgres");
         let added = install_module(&project.0, "api_keys").expect("install");
@@ -836,6 +1176,46 @@ mod tests {
             .0
             .join("migrations/20261104000008_create_api_keys.sql")
             .is_file());
+    }
+
+    #[test]
+    fn organizations_install_with_auth() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "organizations").expect("install");
+        assert_eq!(added, ["auth", "organizations"]);
+        assert!(project.0.join("src/modules/organizations.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000003_create_organizations.sql")
+            .is_file());
+    }
+
+    #[test]
+    fn organizations_reject_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "organizations").is_err());
+        assert!(!project.0.join("src/modules/organizations.rs").exists());
+    }
+
+    #[test]
+    fn catalog_installs_on_postgres_with_migration() {
+        let project = TempProject::new("postgres");
+        let added = install_module(&project.0, "catalog").expect("install");
+        assert_eq!(added, ["catalog"]);
+        assert!(project.0.join("src/modules/catalog.rs").is_file());
+        assert!(project
+            .0
+            .join("migrations/20261230000005_create_catalog.sql")
+            .is_file());
+        let manifest = fs::read_to_string(project.0.join("Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("thiserror = \"2\""));
+    }
+
+    #[test]
+    fn catalog_rejects_basic_template() {
+        let project = TempProject::new("basic");
+        assert!(install_module(&project.0, "catalog").is_err());
+        assert!(!project.0.join("src/modules/catalog.rs").exists());
     }
 
     #[test]
